@@ -317,7 +317,7 @@ impl FeoxStore {
                 self.stats.keys_with_ttl.fetch_add(1, Ordering::Relaxed);
             }
             (true, false) => {
-                let _ = self.stats.keys_with_ttl.fetch_update(
+                let _ = self.stats.keys_with_ttl.try_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                     |count| Some(count.saturating_sub(1)),

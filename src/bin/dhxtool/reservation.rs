@@ -202,7 +202,7 @@ impl OnlineBackend {
     fn expect_ok(response: Response) -> Result<()> {
         match response {
             Response::Ok => Ok(()),
-            other => Err(unexpected(other)),
+            other => Err(unexpected(&other)),
         }
     }
 }
@@ -326,7 +326,7 @@ impl Backend for OfflineBackend<'_> {
     }
 }
 
-fn unexpected(response: Response) -> Error {
+fn unexpected(response: &Response) -> Error {
     Error::control_protocol(format!("unexpected reservation response: {response:?}"))
 }
 

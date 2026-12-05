@@ -245,7 +245,10 @@ impl ReceiveBuffers {
 /// One send operation whose buffers must outlive the submission. The buffer
 /// fields are not read after construction; they own the memory referenced by
 /// the msghdr until the completion arrives.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields only own memory referenced by C pointers in msghdr; never read in Rust"
+)]
 struct SendOp {
     payload: Box<[u8]>,
     name: Box<libc::sockaddr_in>,

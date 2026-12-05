@@ -40,7 +40,11 @@ use crate::server::DhcpServer;
 
 /// Version of the request/response vocabulary. `dhxtool` refuses to operate
 /// against a daemon that speaks a different version.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// Project rule: this stays at `1` unless the user explicitly commands a
+/// protocol version change. Adding or changing requests and responses is not,
+/// by itself, a reason to bump it.
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Upper bound for one encoded request or response frame.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;

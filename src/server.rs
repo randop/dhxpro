@@ -5,17 +5,14 @@
 //! layer in [`crate::net`] is responsible for delivering and transmitting
 //! them. This separation keeps the protocol testable without privileges.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use crate::dhcp::MessageType;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
 use crate::alloc;
 use crate::config::{Config, SubnetConfig};
-use crate::dhcp::{self, ParsedRequest};
+use crate::dhcp::{self, MessageType, ParsedRequest};
 use crate::error::{Error, Result};
 use crate::model::LeaseEntry;
 use crate::storage::{Clock, StateCoordinator, StoreHealth, StoreOptions};
@@ -719,19 +716,6 @@ fn classify(request: &ParsedRequest) -> RequestForm {
 /// Deterministic seeding helper for environments where `OsRng` is not
 /// available. `SmallRng::from_os_rng` is used in production; this exists so
 /// the server can be constructed in constrained tests if needed.
-#[allow(dead_code)]
-fn fallback_seed() -> u64 {
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u32(std::process::id());
-    hasher.write_u64(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0),
-    );
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

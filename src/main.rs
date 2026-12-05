@@ -40,7 +40,7 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("dhxpro: {error}");
@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: &Cli) -> Result<()> {
     if !cli.unexpected.is_empty() {
         return Err(Error::Other(format!(
             "unexpected argument {:?}: dhxpro only runs the DHCP service and takes no \
@@ -132,7 +132,7 @@ mod tests {
             "reservation",
         ] {
             let cli = Cli::try_parse_from(["dhxpro", "--config", "x.yaml", command]).unwrap();
-            let error = run(cli).unwrap_err().to_string();
+            let error = run(&cli).unwrap_err().to_string();
             assert!(error.contains(command), "{error}");
             assert!(error.contains("dhxtool"), "{error}");
         }

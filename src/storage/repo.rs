@@ -197,8 +197,7 @@ impl Repo {
     /// Idempotent delete: a missing key is treated as already deleted.
     pub fn delete_raw(&self, key: &[u8]) -> Result<()> {
         match self.store.delete(key) {
-            Ok(()) => Ok(()),
-            Err(feoxdb::FeoxError::KeyNotFound) => Ok(()),
+            Ok(()) | Err(feoxdb::FeoxError::KeyNotFound) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -211,7 +210,7 @@ impl Repo {
             let page = self.store.range_query(&start, &end, SCAN_PAGE)?;
             let page_len = page.len();
             if let Some((last_key, _)) = page.last() {
-                start = last_key.clone();
+                start.clone_from(last_key);
                 start.push(0);
             }
             out.extend(page);
