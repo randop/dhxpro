@@ -313,7 +313,7 @@ fn reservation_commands_use_the_running_service_control_socket() {
     assert!(listing.contains("disabled"), "{listing}");
 
     let status = fx.tool_ok(&["status"]);
-    assert!(status.contains("control protocol 1"), "{status}");
+    assert!(status.contains("control protocol 2"), "{status}");
     assert!(
         status.contains(&format!("pid: {}", std::process::id())),
         "{status}"

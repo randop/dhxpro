@@ -209,10 +209,7 @@ impl OnlineBackend {
 
 impl Backend for OnlineBackend {
     fn list(&mut self) -> Result<Vec<ReservationRecord>> {
-        match self.client.request(&Request::ListReservations)? {
-            Response::Reservations(records) => Ok(records),
-            other => Err(unexpected(other)),
-        }
+        self.client.list_reservations()
     }
 
     fn add(

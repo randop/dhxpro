@@ -106,11 +106,23 @@ between packets.
 The control socket uses blocking `std::os::unix::net` streams on its own
 thread; this does not touch the io_uring DHCP path. The wire format is one
 4-byte big-endian length followed by a postcard-encoded request or response.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a2ac2a20373da575121285ea911e68b199dbe45d0023bae607969c91c8349b1a -->
+
 The first frame must be a protocol handshake; `dhxtool` refuses to operate
-against a different control protocol version. Frames are capped at 1 MiB. The
-socket is created with mode `0600` and defaults to `<storage.path>.sock`; a
-stale socket left by a crashed process is replaced, while a live socket or a
-non-socket file is never removed.
+against a different control protocol version. Both binaries must be upgraded
+together to use protocol v2. Frames are capped at 1 MiB, and the daemon allows
+about five seconds to receive each complete request. Reservation listings stream
+a snapshot sorted by MAC, with large records split across frames. The state
+lock is released before streaming begins.
+
+The socket defaults to `<storage.path>.sock` and has mode `0600`. The daemon
+also checks that each connecting peer has the same effective UID before reading
+its requests. A stale socket left by a crashed process is replaced; a live
+socket or a file that is not a socket is never removed.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Build
 

@@ -18,14 +18,16 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::mem::{size_of, MaybeUninit};
 use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -38,12 +40,13 @@ use crate::server::DhcpServer;
 
 /// Version of the request/response vocabulary. `dhxtool` refuses to operate
 /// against a daemon that speaks a different version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Upper bound for one encoded request or response frame. Reservation listings
-/// are small; the limit protects the embedded target from a malicious or
-/// corrupt peer allocating unbounded memory.
+/// Upper bound for one encoded request or response frame.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
+// Postcard encodes a chunk's variant, boolean and byte length in at most
+// 1 + 1 + 3 bytes at this frame size.
+const MAX_RESERVATION_CHUNK_LEN: usize = MAX_FRAME_LEN - 5;
 
 /// How long the listener sleeps between non-blocking `accept` calls. Bounds
 /// both idle wakeups and shutdown latency for the control thread.
@@ -51,6 +54,8 @@ const ACCEPT_POLL: Duration = Duration::from_millis(100);
 /// Read timeout on an accepted connection. Partial frames are retained and the
 /// read resumes, so this only controls how quickly shutdown is noticed.
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum wait for a complete request, including a partial frame.
+const REQUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Admin mutations flush the journal, which can be slow on embedded flash.
 /// The timeout is a liveness bound, not a performance expectation.
@@ -66,7 +71,7 @@ pub enum Request {
     },
     /// Runtime health and state summary.
     Status,
-    /// All stored reservation records, sorted by MAC.
+    /// Stream all stored reservation records, sorted by MAC.
     ListReservations,
     AddReservation {
         mac: MacAddr,
@@ -121,11 +126,16 @@ pub enum Response {
         pid: u32,
     },
     Status(StatusReport),
-    Reservations(Vec<ReservationRecord>),
+    /// A fragment of one postcard-encoded reservation record.
+    ReservationChunk {
+        end_of_record: bool,
+        bytes: Vec<u8>,
+    },
     Ok,
     Error {
         message: String,
     },
+    ReservationsEnd,
 }
 
 // The control thread shares the server with the io_uring loop behind a mutex.
@@ -300,6 +310,7 @@ fn serve_connection(
     server: &Mutex<DhcpServer>,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    authenticate_peer(&stream, unsafe { libc::geteuid() })?;
     stream
         .set_read_timeout(Some(CONNECTION_READ_TIMEOUT))
         .map_err(|error| Error::control(format!("failed to set control read timeout: {error}")))?;
@@ -332,6 +343,12 @@ fn serve_connection(
             break;
         }
 
+        if request == Request::ListReservations {
+            if !serve_reservations(&mut stream, server, shutdown)? {
+                break;
+            }
+            continue;
+        }
         let response = handle_request(server, request);
         let failed = matches!(response, Response::Error { .. });
         write_frame(&mut stream, &response)?;
@@ -342,6 +359,79 @@ fn serve_connection(
         }
     }
     Ok(())
+}
+
+fn authenticate_peer(stream: &UnixStream, service_uid: libc::uid_t) -> Result<()> {
+    let mut credentials = MaybeUninit::<libc::ucred>::uninit();
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // Linux supplies the credentials captured when the peer connected.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::control(format!(
+            "failed to read control peer credentials: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if len as usize != size_of::<libc::ucred>() {
+        return Err(Error::control("invalid control peer credentials"));
+    }
+    if unsafe { credentials.assume_init() }.uid != service_uid {
+        return Err(Error::control(
+            "control peer UID does not match the service UID",
+        ));
+    }
+    Ok(())
+}
+
+fn serve_reservations(
+    stream: &mut UnixStream,
+    server: &Mutex<DhcpServer>,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    let snapshot = server
+        .lock()
+        .map_err(|_| Error::control("server state lock is poisoned"))
+        .and_then(|guard| admin::list(guard.coordinator()));
+    let records = match snapshot {
+        Ok(records) => records,
+        Err(error) => {
+            write_frame(
+                stream,
+                &Response::Error {
+                    message: error.to_string(),
+                },
+            )?;
+            return Ok(false);
+        }
+    };
+    // Stream a consistent snapshot without holding the DHCP state lock during I/O.
+    for record in records {
+        let encoded = postcard::to_allocvec(&record)
+            .map_err(|error| Error::control(format!("failed to encode reservation: {error}")))?;
+        let mut chunks = encoded.chunks(MAX_RESERVATION_CHUNK_LEN).peekable();
+        while let Some(bytes) = chunks.next() {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            write_frame(
+                stream,
+                &Response::ReservationChunk {
+                    end_of_record: chunks.peek().is_none(),
+                    bytes: bytes.to_vec(),
+                },
+            )?;
+        }
+    }
+    write_frame(stream, &Response::ReservationsEnd)?;
+    Ok(true)
 }
 
 fn handle_request(server: &Mutex<DhcpServer>, request: Request) -> Response {
@@ -404,7 +494,6 @@ fn status_response(server: &mut DhcpServer) -> Response {
 fn admin_response(server: &mut DhcpServer, request: Request) -> Response {
     let (coordinator, config, now) = server.admin_parts();
     let result = match request {
-        Request::ListReservations => admin::list(coordinator).map(Response::Reservations),
         Request::AddReservation {
             mac,
             subnet,
@@ -436,9 +525,9 @@ fn admin_response(server: &mut DhcpServer, request: Request) -> Response {
         Request::RemoveReservation { mac, subnet } => {
             admin::remove(coordinator, mac, &subnet, now).map(|_| Response::Ok)
         }
-        Request::Hello { .. } | Request::Status => Err(Error::control_protocol(
-            "request was handled on the wrong path".to_string(),
-        )),
+        Request::Hello { .. } | Request::Status | Request::ListReservations => Err(
+            Error::control_protocol("request was handled on the wrong path".to_string()),
+        ),
     };
     match result {
         Ok(response) => response,
@@ -548,8 +637,18 @@ impl ControlClient {
     }
 
     /// Exchange one frame without interpreting a [`Response::Error`].
+    /// Use [`Self::list_reservations`] for the streamed listing.
     pub fn call(&mut self, request: &Request) -> Result<Response> {
+        if *request == Request::ListReservations {
+            return Err(Error::control_protocol(
+                "use list_reservations for streamed replies",
+            ));
+        }
         write_frame(&mut self.stream, request)?;
+        self.read_response()
+    }
+
+    fn read_response(&mut self) -> Result<Response> {
         read_frame(&mut self.stream)?.ok_or_else(|| {
             Error::control_protocol("dhxpro closed the control connection without a response")
         })
@@ -560,6 +659,34 @@ impl ControlClient {
         match self.call(request)? {
             Response::Error { message } => Err(Error::Remote(message)),
             response => Ok(response),
+        }
+    }
+
+    /// Read the complete, sorted reservation snapshot.
+    pub fn list_reservations(&mut self) -> Result<Vec<ReservationRecord>> {
+        write_frame(&mut self.stream, &Request::ListReservations)?;
+        let mut records = Vec::new();
+        let mut pending = Vec::new();
+        loop {
+            match self.read_response()? {
+                Response::ReservationChunk {
+                    end_of_record,
+                    bytes,
+                } if !bytes.is_empty() => {
+                    pending.extend_from_slice(&bytes);
+                    if end_of_record {
+                        records.push(decode_frame(&pending)?);
+                        pending.clear();
+                    }
+                }
+                Response::ReservationsEnd if pending.is_empty() => return Ok(records),
+                Response::Error { message } => return Err(Error::Remote(message)),
+                _ => {
+                    return Err(Error::control_protocol(
+                        "invalid reservation stream response",
+                    ))
+                }
+            }
         }
     }
 }
@@ -642,7 +769,17 @@ impl FrameReader {
         stream: &mut UnixStream,
         shutdown: &AtomicBool,
     ) -> Result<Option<T>> {
+        let deadline = Instant::now() + REQUEST_FRAME_TIMEOUT;
         loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::control(
+                    "timed out waiting for a complete control request",
+                ));
+            }
+
             if self.buffer.len() >= 4 {
                 let length = u32::from_be_bytes([
                     self.buffer[0],
@@ -660,10 +797,6 @@ impl FrameReader {
                     self.buffer.drain(..4 + length);
                     return decode_frame(&payload).map(Some);
                 }
-            }
-
-            if shutdown.load(Ordering::Relaxed) {
-                return Ok(None);
             }
 
             let mut chunk = [0u8; 4096];
@@ -714,10 +847,7 @@ mod tests {
     }
 
     fn reservations(client: &mut ControlClient) -> Vec<ReservationRecord> {
-        match call(client, Request::ListReservations) {
-            Response::Reservations(records) => records,
-            other => panic!("expected reservations, got {other:?}"),
-        }
+        client.list_reservations().unwrap()
     }
 
     #[test]
@@ -750,6 +880,86 @@ mod tests {
         payload.push(0);
         let error = decode_frame::<Request>(&payload).unwrap_err();
         assert!(matches!(error, Error::ControlProtocol(_)), "{error}");
+    }
+
+    #[test]
+    fn peer_credentials_require_the_service_uid() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        authenticate_peer(&stream, uid).unwrap();
+        assert!(authenticate_peer(&stream, uid ^ 1).is_err());
+    }
+
+    #[test]
+    fn incomplete_request_does_not_block_the_next_client() {
+        let (_dir, socket, server) = test_server();
+        let _control = ControlServer::start(server).unwrap();
+        let mut idle = ControlClient::connect(&socket).unwrap();
+        idle.stream.write_all(&[0]).unwrap();
+
+        let mut next = UnixStream::connect(&socket).unwrap();
+        next.set_read_timeout(Some(REQUEST_FRAME_TIMEOUT + Duration::from_secs(2)))
+            .unwrap();
+        write_frame(
+            &mut next,
+            &Request::Hello {
+                protocol: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame::<_, Response>(&mut next).unwrap(),
+            Some(Response::Hello { .. })
+        ));
+    }
+
+    #[test]
+    fn lists_multi_frame_snapshots_in_mac_order() {
+        let (_dir, socket, server) = test_server();
+        let _control = ControlServer::start(server).unwrap();
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let first = MacAddr::parse("aabbccddee01").unwrap();
+        let second = MacAddr::parse("aabbccddee02").unwrap();
+        // The two entries for `first` fill one journal value, leaving less
+        // space than the wire chunk header needs.
+        let hostname = "x".repeat(crate::model::MAX_JOURNAL_VALUE_LEN / 2 - 28);
+        for (mac, subnet, ip) in [
+            (second, "lan", Ipv4Addr::new(192, 168, 1, 112)),
+            (first, "lan", Ipv4Addr::new(192, 168, 1, 111)),
+            (first, "guest", Ipv4Addr::new(10, 20, 0, 111)),
+        ] {
+            assert_eq!(
+                call(
+                    &mut client,
+                    Request::AddReservation {
+                        mac,
+                        subnet: subnet.to_string(),
+                        ip,
+                        hostname: Some(hostname.clone()),
+                    }
+                ),
+                Response::Ok
+            );
+        }
+
+        let records = reservations(&mut client);
+        assert!(postcard::to_allocvec(&records[0]).unwrap().len() > MAX_RESERVATION_CHUNK_LEN);
+        assert_eq!(
+            records.iter().map(|record| record.mac).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(records[0].entries_by_subnet.len(), 2);
+        assert_eq!(records[1].entries_by_subnet.len(), 1);
+        for entry in records
+            .iter()
+            .flat_map(|record| record.entries_by_subnet.values())
+        {
+            assert_eq!(entry.hostname.as_deref(), Some(hostname.as_str()));
+        }
+        assert!(matches!(
+            call(&mut client, Request::Status),
+            Response::Status(_)
+        ));
     }
 
     #[test]
@@ -856,7 +1066,7 @@ mod tests {
         write_frame(
             &mut stream,
             &Request::Hello {
-                protocol: PROTOCOL_VERSION + 1,
+                protocol: PROTOCOL_VERSION - 1,
             },
         )
         .unwrap();
