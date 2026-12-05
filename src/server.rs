@@ -81,7 +81,7 @@ pub struct DhcpServer {
 
 impl DhcpServer {
     /// Open persistent state and prepare the allocator cursors. This is the
-    /// startup path used by `serve`; pending journal intents are replayed
+    /// startup path of the `dhxpro` service; pending journal intents are replayed
     /// before this returns.
     pub fn new(config: Config, store: StoreOptions) -> Result<Self> {
         let coordinator = StateCoordinator::open(&store)?;
@@ -109,7 +109,7 @@ impl DhcpServer {
             }
             return Err(Error::State(format!(
                 "storage integrity check found {} problem(s); refusing to serve (run \
-                 `dhxpro preflight` for the full report)",
+                 `dhxtool preflight` for the full report)",
                 problems.len()
             )));
         }
@@ -135,6 +135,14 @@ impl DhcpServer {
 
     pub fn coordinator(&self) -> &StateCoordinator {
         &self.coordinator
+    }
+
+    /// Borrow the pieces reservation administration needs from the control
+    /// channel: the single-writer coordinator, immutable configuration and the
+    /// current wall-clock time.
+    pub(crate) fn admin_parts(&mut self) -> (&mut StateCoordinator, &Config, u64) {
+        let now = self.clock.now();
+        (&mut self.coordinator, &self.config, now)
     }
 
     /// Periodic work driven by the io_uring timer: expire stale bindings and

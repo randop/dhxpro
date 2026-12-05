@@ -373,7 +373,7 @@ impl StateCoordinator {
         Ok(())
     }
 
-    /// Read-only consistency report used by `preflight` and operators.
+    /// Read-only consistency report used by `dhxtool preflight` and operators.
     pub fn integrity_report(&self, config: &Config, now: u64) -> Result<Vec<String>> {
         let mut problems = Vec::new();
         let owners = self.repo.owners()?;

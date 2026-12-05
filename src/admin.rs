@@ -1,8 +1,10 @@
-//! Offline MAC reservation administration.
+//! MAC reservation administration.
 //!
-//! All mutations use the same durable redo journal as the DHCP server. The
-//! CLI acquires the exclusive store lock, so it can only run while the server
-//! is stopped (or against a separate store).
+//! This is the domain logic behind `dhxtool reservation`. The running `dhxpro`
+//! service calls it through its control channel; `dhxtool` calls it directly
+//! when the service is stopped. All mutations use the same durable redo journal
+//! as the DHCP server. The offline path acquires the exclusive store lock, so
+//! it only runs while no service owns the store.
 
 use std::net::Ipv4Addr;
 

@@ -1,11 +1,14 @@
 # Example dhxpro configuration. Storage is a FeOxDB device file.
-# Create the parent directory before `preflight` or `serve`.
+# Create the parent directory before running `dhxtool preflight` or starting dhxpro.
 schema_version: 1
 storage:
   path: /var/lib/dhxpro/state.feox
   file_size_mib: 64
   max_memory_mib: 64
   hash_bits: 16
+# Optional local control socket used by `dhxtool` while the service is
+# running. Defaults to <storage.path>.sock. The path must be absolute.
+# control_socket: /run/dhxpro.sock
 authoritative: true
 subnets:
   - id: lan
