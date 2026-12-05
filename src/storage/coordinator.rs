@@ -373,7 +373,7 @@ impl StateCoordinator {
         Ok(())
     }
 
-    /// Read-only consistency report used by `preflight` and operators.
+    /// Read-only consistency report used by `dhxtool preflight` and operators.
     pub fn integrity_report(&self, config: &Config, now: u64) -> Result<Vec<String>> {
         let mut problems = Vec::new();
         let owners = self.repo.owners()?;
@@ -397,8 +397,7 @@ impl StateCoordinator {
                     let matches = record
                         .as_ref()
                         .and_then(|record| record.entries_by_subnet.get(&owner.subnet_id))
-                        .map(|entry| entry.ip == owner.ip && entry.enabled)
-                        .unwrap_or(false);
+                        .is_some_and(|entry| entry.ip == owner.ip && entry.enabled);
                     if !matches {
                         problems.push(format!(
                             "reservation owner {} for {} has no matching enabled reservation",
@@ -417,12 +416,11 @@ impl StateCoordinator {
                     let matches = record
                         .as_ref()
                         .and_then(|record| record.entries_by_subnet.get(&owner.subnet_id))
-                        .map(|entry| {
+                        .is_some_and(|entry| {
                             entry.ip == owner.ip
                                 && entry.generation == owner.generation
                                 && entry.blocks_at(now)
-                        })
-                        .unwrap_or(false);
+                        });
                     if !matches {
                         problems.push(format!(
                             "owner {} for {} ({:?}, generation {}) has no matching live lease entry",
@@ -473,11 +471,9 @@ impl StateCoordinator {
                     // decline quarantine), the owner role reflects that live
                     // binding instead of the permanent reservation role. The
                     // MAC and subnet must still match the reservation.
-                    let owner_matches = self
-                        .repo
-                        .owner(entry.ip)?
-                        .map(|owner| owner.mac == record.mac && owner.subnet_id == entry.subnet_id)
-                        .unwrap_or(false);
+                    let owner_matches = self.repo.owner(entry.ip)?.is_some_and(|owner| {
+                        owner.mac == record.mac && owner.subnet_id == entry.subnet_id
+                    });
                     if !owner_matches {
                         problems.push(format!(
                             "enabled reservation {}/{} for {} has no matching IP-owner entry",

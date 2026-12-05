@@ -5,6 +5,7 @@ VALIDATOR_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 REPO_ROOT=$(cd -- "$VALIDATOR_DIR/.." && pwd)
 SELF="$VALIDATOR_DIR/scripts/run-e2e.sh"
 DHXPRO_BIN=${DHXPRO_BIN:-"$REPO_ROOT/target/release/dhxpro"}
+DHXTOOL_BIN=${DHXTOOL_BIN:-"$REPO_ROOT/target/release/dhxtool"}
 
 require_command() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -32,19 +33,25 @@ if [[ -z "${DHXPRO_E2E_IN_NETNS:-}" ]]; then
   if [[ "${DHXPRO_SKIP_BUILD:-0}" != "1" ]]; then
     require_command cargo
     (cd "$REPO_ROOT" && cargo build --release --locked)
-  elif [[ ! -x "$DHXPRO_BIN" ]]; then
-    echo "dhxpro e2e: DHXPRO_SKIP_BUILD=1 but binary is missing: $DHXPRO_BIN" >&2
-    exit 1
+  else
+    for bin in "$DHXPRO_BIN" "$DHXTOOL_BIN"; do
+      if [[ ! -x "$bin" ]]; then
+        echo "dhxpro e2e: DHXPRO_SKIP_BUILD=1 but binary is missing: $bin" >&2
+        exit 1
+      fi
+    done
   fi
 
-  if [[ ! -x "$DHXPRO_BIN" ]]; then
-    echo "dhxpro e2e: release binary is not executable: $DHXPRO_BIN" >&2
-    exit 1
-  fi
+  for bin in "$DHXPRO_BIN" "$DHXTOOL_BIN"; do
+    if [[ ! -x "$bin" ]]; then
+      echo "dhxpro e2e: release binary is not executable: $bin" >&2
+      exit 1
+    fi
+  done
 
   BASH_BIN=$(command -v bash)
   if [[ "$(id -u)" -eq 0 ]]; then
-    exec env DHXPRO_E2E_IN_NETNS=1 DHXPRO_BIN="$DHXPRO_BIN" \
+    exec env DHXPRO_E2E_IN_NETNS=1 DHXPRO_BIN="$DHXPRO_BIN" DHXTOOL_BIN="$DHXTOOL_BIN" \
       unshare --net "$BASH_BIN" "$SELF" "$@"
   fi
 
@@ -52,7 +59,7 @@ if [[ -z "${DHXPRO_E2E_IN_NETNS:-}" ]]; then
     echo "dhxpro e2e: unprivileged user namespaces are unavailable; run this suite as root" >&2
     exit 1
   fi
-  exec env DHXPRO_E2E_IN_NETNS=1 DHXPRO_BIN="$DHXPRO_BIN" \
+  exec env DHXPRO_E2E_IN_NETNS=1 DHXPRO_BIN="$DHXPRO_BIN" DHXTOOL_BIN="$DHXTOOL_BIN" \
     unshare --user --map-root-user --net "$BASH_BIN" "$SELF" "$@"
 fi
 
@@ -158,6 +165,7 @@ nsenter -t "$NS_PID" -n ip route add 192.168.50.0/24 via "$CLIENT_IP" dev "$SERV
 
 export DHXPRO_E2E_WORKDIR="$WORKDIR"
 export DHXPRO_E2E_BIN="$DHXPRO_BIN"
+export DHXPRO_E2E_TOOL_BIN="$DHXTOOL_BIN"
 export DHXPRO_E2E_SERVER_NS_PID="$NS_PID"
 export DHXPRO_E2E_CLIENT_IF="$CLIENT_IF"
 export DHXPRO_E2E_SERVER_IF="$SERVER_IF"

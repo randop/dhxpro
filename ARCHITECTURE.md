@@ -2,10 +2,23 @@
 
 dhxpro is a static ARMv7-A musl DHCPv4 server for embedded Linux. All DHCP
 packet I/O is performed through Linux `io_uring`; all reservations, leases and
-allocator state live in FeOxDB. There is no socket or storage fallback.
+allocator state live in FeOxDB. There is no DHCP socket or storage fallback.
+Local management uses a separate Unix-socket control channel owned by the
+service.
 
 The primary target is the Luckfox Pico Pro / Max running a Buildroot kernel
 with `io_uring` enabled.
+
+The project builds two static executables from one crate:
+
+- `dhxpro` is the DHCP service. It takes only `--config` and has no
+  subcommands. While it runs it serves a local management RPC on a Unix
+  domain socket; the control channel is not a command-line surface.
+- `dhxtool` is the administration CLI: reservation management, runtime
+  status, configuration checks, readiness probes, smoke tests and small
+  utilities. Reservation commands use the running service's control socket
+  when it is available and otherwise work offline while the service is
+  stopped.
 
 ## Architecture
 
@@ -22,13 +35,24 @@ with `io_uring` enabled.
   process lock and a durable redo journal.
 - `src/config.rs` validates the complete YAML document before any network or
   storage I/O.
-- `src/admin.rs` and `src/main.rs` implement the offline reservation CLI.
+- `src/main.rs` is the `dhxpro` service entry point: load the configuration,
+  run the readiness checks, open the store, bind DHCP, start the control
+  channel and serve.
+- `src/admin.rs` holds the reservation management logic (validation and
+  durable journaled mutations). It is shared by the control channel, the
+  offline `dhxtool` path and the service's tests.
+- `src/control.rs` is the local Unix-socket RPC between `dhxpro` and
+  `dhxtool`. It uses a length-prefixed postcard frame and dispatches each
+  request to `src/admin.rs` while holding the same server state lock the
+  io_uring loop uses.
+- `src/bin/dhxtool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
+  error reporting), `reservation.rs` and `utility.rs`.
 
-`preflight` and `smoke-test` create an io_uring instance, verify
-`RECVMSG`, `SENDMSG`, `TIMEOUT`, `ASYNC_CANCEL` and `IP_PKTINFO`, and perform a
-loopback exchange. `serve` runs the same probe before opening the store and
-binding port 67, and fails startup if any capability is unavailable. Required
-capabilities are never replaced by another backend.
+`dhxtool preflight` and `dhxtool smoke-test` create an io_uring instance,
+verify `RECVMSG`, `SENDMSG`, `TIMEOUT`, `ASYNC_CANCEL` and `IP_PKTINFO`, and
+perform a loopback exchange. `dhxpro` runs the same probe at startup, before
+opening the store and binding port 67, and fails startup if any capability is
+unavailable. Required capabilities are never replaced by another backend.
 
 ## Storage model
 
@@ -62,8 +86,40 @@ and IP-owner state have been durably flushed. Storage failures stop new
 allocations until replay succeeds.
 
 FeOxDB has no cross-process lock, so dhxpro takes a non-blocking exclusive
-`flock` on `<store>.lock`. The server and reservation commands cannot run
-against the same store simultaneously.
+`flock` on `<store>.lock`. Offline `dhxtool` commands that open the store
+(`preflight`, `smoke-test`, and `reservation ...` when the service is not
+running) take the same lock, so the service and those commands cannot run
+against the same store simultaneously. When the lock is held, `dhxtool` fails
+with the holder's PID (read from the lock file) and a reminder to stop the
+service first.
+
+The service remains the only process that writes the store. While it runs,
+`dhxtool reservation` and `dhxtool status` connect to the service-owned Unix
+socket instead of opening FeOxDB. `dhxpro` handles those requests on a
+dedicated control thread and locks the in-process `DhcpServer` while a request
+runs, so DHCP packet handling and reservation changes never observe partially
+applied state. The single-writer coordinator, durable redo journal and
+exclusive store lock are unchanged. The io_uring event loop never holds the
+state lock while waiting for completions, so management stays responsive
+between packets.
+
+The control socket uses blocking `std::os::unix::net` streams on its own
+thread; this does not touch the io_uring DHCP path. The wire format is one
+4-byte big-endian length followed by a postcard-encoded request or response.
+
+The first frame must be a protocol handshake; `dhxtool` refuses to operate
+against a different control protocol version. Both binaries must be upgraded
+together to use protocol v1. The protocol version remains 1 unless the user
+explicitly commands a change; feature work does not bump it. Frames are capped
+at 1 MiB, and the daemon allows
+about five seconds to receive each complete request. Reservation listings stream
+a snapshot sorted by MAC, with large records split across frames. The state
+lock is released before streaming begins.
+
+The socket defaults to `<storage.path>.sock` and has mode `0600`. The daemon
+also checks that each connecting peer has the same effective UID before reading
+its requests. A stale socket left by a crashed process is replaced; a live
+socket or a file that is not a socket is never removed.
 
 ## Build
 
@@ -88,9 +144,11 @@ The ABI check requires Python 3, libclang and `bindgen-cli` 0.69.4
 assertions and compares the selected Rust bindings with ARM-generated bindings
 for sizes, alignments, and non-padding field offsets and widths.
 
-The resulting binary is
-`target/armv7-unknown-linux-musleabihf/release/dhxpro`. The check script
-requires an `ELF32` ARM file with no `INTERP` and no `NEEDED` entries.
+The resulting binaries are
+`target/armv7-unknown-linux-musleabihf/release/dhxpro` and
+`target/armv7-unknown-linux-musleabihf/release/dhxtool`. The check script
+verifies both (or the paths given as arguments) and requires an `ELF32` ARM
+file with no `INTERP` and no `NEEDED` entries.
 
 `io-uring` 0.7.15 only ships prebuilt ABI definitions for 64-bit architectures.
 The ARM build therefore sets `--cfg io_uring_skip_arch_check`. This is used
@@ -104,8 +162,11 @@ part of this build.
 
 ## Target compatibility
 
-The current static ARM release is **1,080,128 bytes** stripped. It is
-`ELF32` ARM EABI5, statically linked, with no interpreter or `NEEDED` entries.
+The static ARMv7-A release builds two binaries: `dhxpro` at **1,076,024
+bytes** and `dhxtool` at **1,026,880 bytes**, both stripped `ELF32` ARM EABI5,
+statically linked, with no interpreter or `NEEDED` entries. Each statically
+links FeOxDB and io_uring.
+
 ARM test binaries also cross-compile; run them with the toolchain on `PATH`
 (the release script adds it automatically):
 
@@ -131,7 +192,11 @@ remain open in `plans/project.md`.
 ## Configuration
 
 See `config/dhxpro.example.yaml`. The schema defines storage sizing,
-authoritative mode, one or more subnets and optional relay mappings.
+authoritative mode, one or more subnets and optional relay mappings. The
+optional top-level `control_socket` key overrides the local management socket
+path; it must be absolute and defaults to `<storage.path>.sock`. Unix socket
+paths are limited to about 108 bytes, so use a short path when the store path
+is deep.
 
 Each subnet has:
 
@@ -155,75 +220,95 @@ before startup.
 Validate without touching the network or store:
 
 ```sh
-dhxpro --config /etc/dhxpro.yaml config-check
+dhxtool --config /etc/dhxpro.yaml config-check
 ```
 
-`preflight` additionally probes io_uring, opens and replays the store, checks
+`dhxtool preflight` additionally probes io_uring, opens and replays the store, checks
 storage capabilities and state integrity, verifies each direct interface and
 confirms each server identifier is assigned to its interface. It exits
 non-zero when not ready. Run it while the server is stopped because it takes
 the exclusive store lock.
 
-`serve` runs the same readiness checks itself before opening the store for
+`dhxpro` runs the same readiness checks itself before opening the store for
 service or binding port 67: configuration, io_uring loopback exchange,
 exclusive store access/capabilities, state integrity, direct interfaces and
 server identifiers. It then repeats the post-replay integrity check; cursor
 initialization or reset only happens after that check passes. A failure is
 fatal.
 
-`smoke-test` performs the persistent put/get/flush/reopen check and the
-io_uring loopback exchange. It also takes the exclusive store lock, so run it
-while the server is stopped. It is the recommended post-deployment test:
+`dhxtool smoke-test` performs the persistent put/get/flush/reopen check and
+the io_uring loopback exchange. It also takes the exclusive store lock, so run
+it while the server is stopped. It is the recommended post-deployment test:
 
 ```sh
-dhxpro --config /etc/dhxpro.yaml preflight
-dhxpro --config /etc/dhxpro.yaml smoke-test
+dhxtool --config /etc/dhxpro.yaml preflight
+dhxtool --config /etc/dhxpro.yaml smoke-test
+```
+
+`dhxtool mac <address>` is a pure utility (no configuration or store needed):
+it normalizes a MAC address and prints the reservation and lease keys derived
+from it.
+
+```sh
+dhxtool mac AA-BB-CC-DD-EE-FF
 ```
 
 ## Running
 
 ```sh
-sudo dhxpro --config /etc/dhxpro.yaml serve
+sudo dhxpro --config /etc/dhxpro.yaml
 ```
 
-Port 67 requires root or `CAP_NET_BIND_SERVICE`. The server logs diagnostics
-to stderr and exits non-zero on startup failure, including validation,
-readiness, storage-lock, integrity, io_uring probe and bind failures.
+`dhxpro` takes no commands. The former `dhxpro ... serve`, `preflight`,
+`smoke-test`, `config-check` and `reservation` invocations are rejected with a
+pointer to `dhxtool`.
+
+Port 67 requires root or `CAP_NET_BIND_SERVICE`. The control socket is created
+with mode `0600` after the DHCP socket is bound, so only the service account
+can administer a running server. The server logs diagnostics to stderr and
+exits non-zero on startup failure, including validation, readiness,
+storage-lock, integrity, io_uring probe, bind and control-socket failures.
 SIGINT/SIGTERM trigger a bounded cancellation and drain of pending ring
-operations.
+operations and stop the control thread.
 
 ### Luckfox / Buildroot deployment
 
-1. Install the static binary at `/usr/sbin/dhxpro`.
+1. Install the static binaries at `/usr/sbin/dhxpro` and `/usr/sbin/dhxtool`.
 2. Install `config/dhxpro.example.yaml` as `/etc/dhxpro.yaml` and edit it.
 3. Create the storage directory with permissions for the service account,
    for example `mkdir -p /var/lib/dhxpro && chmod 750 /var/lib/dhxpro`.
 4. Install `packaging/init.d/S99dhxpro` as `/etc/init.d/S99dhxpro` and make it
    executable. It logs to `/var/log/dhxpro.log`, uses `/var/run/dhxpro.pid`
-   and runs an explicit `preflight` before starting `serve` (which also runs
-   its own readiness checks).
+   and runs an explicit `dhxtool preflight` before starting `dhxpro` (which
+   also runs its own readiness checks). If `/usr/sbin/dhxtool` is missing the
+   explicit preflight is skipped with a note in the log; set `TOOL=` to use
+   another path or `PREFLIGHT=0` to disable it.
 5. Ensure the kernel exposes `io_uring` (`CONFIG_IO_URING=y`) and that no
    other DHCP server is active on the configured interfaces.
-6. Run `dhxpro --config /etc/dhxpro.yaml preflight` and `smoke-test`, then
+6. Run `dhxtool --config /etc/dhxpro.yaml preflight` and `smoke-test`, then
    start the service.
 
 ## Reservations
 
-The reservation CLI is offline and takes the exclusive store lock. Stop the
-server first.
+`dhxtool reservation` works both ways. When `dhxpro` is running it connects to
+the control socket and the daemon applies the change through its single-writer
+coordinator; no restart is needed. When the service is stopped, the tool opens
+the store directly and takes the exclusive lock. `dhxtool status` shows the
+running service's PID, storage health and state counts.
 
 ```sh
-dhxpro --config /etc/dhxpro.yaml reservation list
-dhxpro --config /etc/dhxpro.yaml reservation add \
+dhxtool --config /etc/dhxpro.yaml reservation list
+dhxtool --config /etc/dhxpro.yaml reservation add \
     --mac aa:bb:cc:dd:ee:ff --subnet lan --ip 192.168.1.50 --hostname printer
-dhxpro --config /etc/dhxpro.yaml reservation update \
+dhxtool --config /etc/dhxpro.yaml reservation update \
     --mac aabbccddeeff --subnet lan --ip 192.168.1.51
-dhxpro --config /etc/dhxpro.yaml reservation disable \
+dhxtool --config /etc/dhxpro.yaml reservation disable \
     --mac aabbccddeeff --subnet lan
-dhxpro --config /etc/dhxpro.yaml reservation enable \
+dhxtool --config /etc/dhxpro.yaml reservation enable \
     --mac aabbccddeeff --subnet lan
-dhxpro --config /etc/dhxpro.yaml reservation remove \
+dhxtool --config /etc/dhxpro.yaml reservation remove \
     --mac aabbccddeeff --subnet lan
+dhxtool --config /etc/dhxpro.yaml status
 ```
 
 MAC input accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
@@ -250,15 +335,22 @@ remain stored but do not claim their address and are never allocated.
 
 ## Test status
 
-Host validation currently covers 132 unit tests: raw DHCP wire validation,
-the in-tree DHCP codec, DHCP state machine, relay routing, allocation,
-reservations, quarantine restoration, journal crash boundaries, replay,
-storage locking, configuration validation, io_uring loopback/cancellation and
-preflight.
+Host validation currently covers 180 tests: 151 library unit tests (raw DHCP
+wire validation, the in-tree DHCP codec, DHCP state machine, relay routing,
+allocation, reservations, quarantine restoration, journal crash boundaries,
+replay, storage locking, configuration validation, control framing, stale/live
+socket handling, control-server reservation management, io_uring
+loopback/cancellation and preflight), 17 unit tests inside the two binaries
+(argument parsing, the service-only contract, listing format, lock-contention
+messages, status rendering) and 12 black-box tests in `tests/cli.rs` that run
+both executables against a temporary store (reservation lifecycle across
+separate processes, online management through a control server, validation
+failures, lock contention, stale-socket fallback, config-check, smoke-test,
+`status`, `mac`, help and version output).
 `cargo clippy --all-targets -- -D warnings` is clean.
 
 The `validator/` package adds a pnpm-driven DHCPv4 end-to-end suite that boots
-the real release binary on an isolated veth/network namespace and exchanges
+the real release binaries on an isolated veth/network namespace and exchanges
 packets on UDP ports 67 and 68. It covers direct and relayed DORA, reservations,
 authoritative NAKs, RELEASE, DECLINE quarantine, INFORM, renewal, option 82 and
 restart persistence. No npm runtime dependencies are required.
@@ -269,8 +361,9 @@ pnpm install
 pnpm test
 ```
 
-The runner builds `target/release/dhxpro` first and enters its own network
-namespace. It works without host root when unprivileged user namespaces are
+The runner builds `target/release/dhxpro` and `target/release/dhxtool` first
+(the tool seeds reservations while the server is stopped) and enters its own
+network namespace. It works without host root when unprivileged user namespaces are
 enabled; otherwise run it as root. See `validator/README.md` for environment
 overrides and current limitations.
 

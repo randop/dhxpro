@@ -662,18 +662,16 @@ pub fn decline_lease(
     entry.lease_expires_at = 0;
     entry.generation = entry.generation.saturating_add(1);
     entry.updated_at = now;
-    let entry = entry.clone();
-    record
-        .entries_by_subnet
-        .insert(subnet.id.clone(), entry.clone());
+    let generation = entry.generation;
+    let declined_until = entry.declined_until;
 
     let owner = IpOwner {
         ip,
         subnet_id: subnet.id.clone(),
         mac,
         role: OwnerRole::Decline,
-        generation: entry.generation,
-        expires_at: entry.declined_until,
+        generation,
+        expires_at: declined_until,
         updated_at: now,
     };
     coordinator.apply(
@@ -695,9 +693,9 @@ fn owner_cleanup_op(
 ) -> Result<JournalOp> {
     let reserves_ip = coordinator
         .reservation(owner.mac)?
-        .and_then(|record| record.entries_by_subnet.get(&owner.subnet_id).cloned())
-        .map(|entry| entry.enabled && entry.ip == owner.ip)
-        .unwrap_or(false);
+        .as_ref()
+        .and_then(|record| record.entries_by_subnet.get(&owner.subnet_id))
+        .is_some_and(|entry| entry.enabled && entry.ip == owner.ip);
 
     if reserves_ip {
         Ok(JournalOp::put(
@@ -758,14 +756,10 @@ pub fn expire_state(
                 ops.push(owner_cleanup_op(coordinator, &owner, now)?);
                 cleaned += 1;
             }
-            Some(_) => {
+            Some(entry) => {
                 // A newer binding exists; the stale owner entry is safe to drop,
                 // but only when the live entry points at a different address.
-                let newer_ip = record
-                    .entries_by_subnet
-                    .get(&owner.subnet_id)
-                    .map(|entry| entry.ip);
-                if newer_ip != Some(owner.ip) {
+                if entry.ip != owner.ip {
                     ops.push(owner_cleanup_op(coordinator, &owner, now)?);
                     cleaned += 1;
                 }

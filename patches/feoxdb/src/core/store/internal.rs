@@ -214,7 +214,7 @@ impl FeoxStore {
         let _ =
             self.stats
                 .keys_with_ttl
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     Some(count.saturating_sub(1))
                 });
         self.stats

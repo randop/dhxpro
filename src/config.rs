@@ -155,6 +155,9 @@ pub struct RelayConfig {
 pub struct Config {
     pub schema_version: u32,
     pub storage: StorageConfig,
+    /// Optional override for the `dhxtool` control socket. When absent the
+    /// socket is `<storage.path>.sock`, beside the store file.
+    pub control_socket: Option<PathBuf>,
     pub authoritative: bool,
     pub subnets: Vec<SubnetConfig>,
     pub relays: Vec<RelayConfig>,
@@ -217,6 +220,21 @@ impl Config {
             .collect()
     }
 
+    /// Unix socket used for the local control RPC between `dhxpro` and
+    /// `dhxtool`.
+    ///
+    /// Defaults to `<storage.path>.sock`, beside the FeOxDB store and its
+    /// `.lock` file, so both binaries derive the same path from the same
+    /// configuration.
+    pub fn control_socket_path(&self) -> PathBuf {
+        if let Some(path) = &self.control_socket {
+            return path.clone();
+        }
+        let mut name = self.storage.path.as_os_str().to_os_string();
+        name.push(".sock");
+        PathBuf::from(name)
+    }
+
     pub fn summary(&self) -> String {
         let direct = self
             .subnets
@@ -234,6 +252,50 @@ impl Config {
         )
     }
 
+    /// Multi-line, human-readable description of the validated configuration.
+    ///
+    /// Shared by the `dhxpro` service (startup banner) and
+    /// `dhxtool config-check` so both always describe the configuration the
+    /// same way. The result has no trailing newline.
+    pub fn details(&self) -> String {
+        let mut lines = vec![
+            self.summary(),
+            format!(
+                "authoritative: {}; storage: {} ({} MiB file, {} MiB memory, hash bits {})",
+                self.authoritative,
+                self.storage.path.display(),
+                self.storage.file_size_mib,
+                self.storage.max_memory_mib,
+                self.storage.hash_bits
+            ),
+            format!("control socket: {}", self.control_socket_path().display()),
+        ];
+        for subnet in &self.subnets {
+            lines.push(format!(
+                "subnet {:?}: {} on {}; server {}; range {}..={}; strategy {}; lease {}s; \
+                 offer hold {}s; decline hold {}s; exclusions {}",
+                subnet.id,
+                subnet.cidr,
+                subnet.interface.as_deref().unwrap_or("(relay only)"),
+                subnet.server_identifier,
+                subnet.range_start,
+                subnet.range_end,
+                subnet.allocation_strategy,
+                subnet.lease_seconds,
+                subnet.offer_hold_seconds,
+                subnet.decline_hold_seconds,
+                subnet.exclusions.len()
+            ));
+        }
+        for relay in &self.relays {
+            lines.push(format!(
+                "relay {} -> subnet {:?}",
+                relay.giaddr, relay.subnet_id
+            ));
+        }
+        lines.join("\n")
+    }
+
     fn from_raw(raw: RawConfig) -> Result<Self> {
         if raw.schema_version != SCHEMA_VERSION {
             return Err(Error::config(format!(
@@ -246,6 +308,7 @@ impl Config {
         }
 
         let storage = validate_storage(&raw.storage)?;
+        let control_socket = validate_control_socket(raw.control_socket)?;
         let mut subnets = Vec::with_capacity(raw.subnets.len());
         let mut subnet_index = HashMap::new();
         let mut server_ids: HashMap<Ipv4Addr, String> = HashMap::new();
@@ -339,6 +402,7 @@ impl Config {
         Ok(Self {
             schema_version: raw.schema_version,
             storage,
+            control_socket,
             authoritative: raw.authoritative,
             subnets,
             relays,
@@ -346,6 +410,23 @@ impl Config {
             relay_index,
         })
     }
+}
+
+fn validate_control_socket(raw: Option<String>) -> Result<Option<PathBuf>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Err(Error::config("control_socket must not be empty"));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(Error::config(format!(
+            "control_socket {} must be an absolute path",
+            path.display()
+        )));
+    }
+    Ok(Some(path))
 }
 
 fn validate_storage(raw: &RawStorage) -> Result<StorageConfig> {
@@ -647,6 +728,8 @@ fn cidrs_overlap(left: &Ipv4Net, right: &Ipv4Net) -> bool {
 struct RawConfig {
     schema_version: u32,
     storage: RawStorage,
+    #[serde(default)]
+    control_socket: Option<String>,
     #[serde(default = "default_true")]
     authoritative: bool,
     subnets: Vec<RawSubnet>,
@@ -719,6 +802,25 @@ mod tests {
 
     fn mutate(yaml: &str, from: &str, to: &str) -> String {
         yaml.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn details_describe_storage_subnets_and_relays() {
+        let config = Config::parse_str(&valid_yaml()).unwrap();
+        let details = config.details();
+        let lines: Vec<&str> = details.lines().collect();
+
+        // summary, storage line, control socket, two subnets, one relay mapping.
+        assert_eq!(lines.len(), 6, "{details}");
+        assert_eq!(lines[0], config.summary());
+        assert!(lines[1].starts_with("authoritative: true; storage: /var/lib/dhxpro/state.feox"));
+        assert_eq!(lines[2], "control socket: /var/lib/dhxpro/state.feox.sock");
+        assert!(lines[3].starts_with("subnet \"lan\": 192.168.1.0/24 on eth0; server 192.168.1.1;"));
+        assert!(lines[3].contains("range 192.168.1.100..=192.168.1.200; strategy incremental;"));
+        assert!(lines[3].contains("lease 3600s; offer hold 60s; decline hold 3600s;"));
+        assert!(lines[4].starts_with("subnet \"guest\": 10.20.0.0/24 on (relay only);"));
+        assert_eq!(lines[5], "relay 10.20.0.1 -> subnet \"guest\"");
+        assert!(!details.ends_with('\n'));
     }
 
     #[test]
@@ -991,6 +1093,42 @@ mod tests {
         let config = Config::parse_str(&valid_yaml()).unwrap();
         assert_eq!(config.storage.file_size_bytes(), 64 * 1024 * 1024);
         assert_eq!(config.storage.max_memory_bytes(), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn control_socket_defaults_beside_the_store() {
+        let config = Config::parse_str(&valid_yaml()).unwrap();
+        assert_eq!(
+            config.control_socket_path(),
+            PathBuf::from("/var/lib/dhxpro/state.feox.sock")
+        );
+    }
+
+    #[test]
+    fn control_socket_can_be_overridden() {
+        let yaml = mutate(
+            &valid_yaml(),
+            "storage:",
+            "control_socket: /run/dhxpro.sock\nstorage:",
+        );
+        let config = Config::parse_str(&yaml).unwrap();
+        assert_eq!(
+            config.control_socket_path(),
+            PathBuf::from("/run/dhxpro.sock")
+        );
+    }
+
+    #[test]
+    fn control_socket_must_be_absolute_and_non_empty() {
+        for value in ["\"\"", "relative.sock"] {
+            let yaml = mutate(
+                &valid_yaml(),
+                "storage:",
+                &format!("control_socket: {value}\nstorage:"),
+            );
+            let error = Config::parse_str(&yaml).unwrap_err().to_string();
+            assert!(error.contains("control_socket"), "{error}");
+        }
     }
 
     #[test]
