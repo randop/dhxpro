@@ -6,11 +6,9 @@
 //! the service uses. Every mutation goes through the same durable redo journal.
 
 use std::fmt::Write as _;
-use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use clap::Subcommand;
 
@@ -21,6 +19,9 @@ use dhxpro::error::{Error, Result};
 use dhxpro::mac::MacAddr;
 use dhxpro::model::ReservationRecord;
 use dhxpro::storage::{Clock, StateCoordinator, StoreOptions};
+
+use crate::format;
+use crate::listing;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -155,26 +156,6 @@ impl Action {
     }
 }
 
-static LIST_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn cancel_listing(_: libc::c_int) {
-    LIST_CANCELLED.store(true, Ordering::Relaxed);
-}
-
-fn install_listing_signal_handlers() -> Result<()> {
-    // This CLI executes one command and exits. Only the online listing needs
-    // to handle these signals and unwind the active stream before exiting.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = cancel_listing as *const () as usize;
-    unsafe { libc::sigemptyset(&mut action.sa_mask) };
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
 /// Execute a reservation operation against the running service when its
 /// control socket is live, and against the store directly otherwise.
 pub fn run(config_path: &Path, command: Command) -> Result<()> {
@@ -184,8 +165,8 @@ pub fn run(config_path: &Path, command: Command) -> Result<()> {
 
     if let Some(mut client) = ControlClient::connect_if_running(&socket)? {
         let cancelled = if matches!(action, Action::List) {
-            install_listing_signal_handlers()?;
-            Some(&LIST_CANCELLED)
+            listing::install_signal_handlers()?;
+            Some(listing::cancelled_flag())
         } else {
             verify_store(&mut client, &config.storage.path)?;
             None
@@ -255,7 +236,7 @@ impl OnlineBackend {
 impl Backend for OnlineBackend {
     fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()> {
         self.client
-            .stream_reservations_cancellable(&LIST_CANCELLED, visit)
+            .stream_reservations_cancellable(listing::cancelled_flag(), visit)
     }
 
     fn add(
@@ -318,7 +299,7 @@ struct OfflineBackend<'a> {
 
 impl Backend for OfflineBackend<'_> {
     fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()> {
-        for record in admin::list(&self.coordinator)? {
+        for record in admin::list_reservations(&self.coordinator)? {
             visit(record)?;
         }
         Ok(())
@@ -385,26 +366,13 @@ fn execute(
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
     match action {
-        Action::List => {
-            let mut output = ReservationListOutput::default();
-            let mut stdout = io::stdout().lock();
-            let nonblocking = cancelled
-                .map(|_| NonblockingOutput::new(libc::STDOUT_FILENO))
-                .transpose()?;
-            let mut write_line = |line: &str| {
-                if let (Some(output), Some(cancelled)) = (&nonblocking, cancelled) {
-                    output.write_all(format!("{line}\n").as_bytes(), cancelled)
-                } else {
-                    writeln!(stdout, "{line}")?;
-                    stdout.flush()?;
-                    Ok(())
-                }
-            };
-            backend.list(&mut |record| output.push(&record, &mut write_line))?;
-            if !output.row_written {
-                write_line("no reservations")?;
-            }
-        }
+        Action::List => listing::render(
+            cancelled,
+            "no reservations",
+            &listing_header(),
+            |visit| backend.list(visit),
+            reservation_rows,
+        )?,
         Action::Add {
             mac,
             subnet,
@@ -412,7 +380,10 @@ fn execute(
             hostname,
         } => {
             backend.add(mac, &subnet, ip, hostname.as_deref())?;
-            println!("reservation added: {mac} subnet {subnet:?} -> {ip}");
+            println!(
+                "reservation added: {} subnet {subnet:?} -> {ip}",
+                format::mac(mac)
+            );
         }
         Action::Update {
             mac,
@@ -421,110 +392,43 @@ fn execute(
             hostname,
         } => {
             backend.update(mac, &subnet, ip, hostname)?;
-            println!("reservation updated: {mac} subnet {subnet:?} -> {ip}");
+            println!(
+                "reservation updated: {} subnet {subnet:?} -> {ip}",
+                format::mac(mac)
+            );
         }
         Action::Disable { mac, subnet } => {
             backend.disable(mac, &subnet)?;
-            println!("reservation disabled: {mac} subnet {subnet:?}");
+            println!(
+                "reservation disabled: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
         Action::Enable { mac, subnet } => {
             backend.enable(mac, &subnet)?;
-            println!("reservation enabled: {mac} subnet {subnet:?}");
+            println!(
+                "reservation enabled: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
         Action::Remove { mac, subnet } => {
             backend.remove(mac, &subnet)?;
-            println!("reservation removed: {mac} subnet {subnet:?}");
+            println!(
+                "reservation removed: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
     }
     Ok(())
 }
 
-struct NonblockingOutput {
-    fd: RawFd,
-    flags: libc::c_int,
-}
-
-impl NonblockingOutput {
-    fn new(fd: RawFd) -> io::Result<Self> {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { fd, flags })
-    }
-
-    fn write_all(&self, mut bytes: &[u8], cancelled: &AtomicBool) -> Result<()> {
-        while !bytes.is_empty() {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            let written = unsafe { libc::write(self.fd, bytes.as_ptr().cast(), bytes.len()) };
-            if written > 0 {
-                bytes = &bytes[written as usize..];
-            } else if written == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-            } else {
-                let error = io::Error::last_os_error();
-                match error.kind() {
-                    io::ErrorKind::Interrupted => {}
-                    io::ErrorKind::WouldBlock => {
-                        let mut fd = libc::pollfd {
-                            fd: self.fd,
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        };
-                        // Bound the wait even if a signal lands just before poll.
-                        if unsafe { libc::poll(&mut fd, 1, 100) } == -1 {
-                            let error = io::Error::last_os_error();
-                            if error.kind() != io::ErrorKind::Interrupted {
-                                return Err(error.into());
-                            }
-                        }
-                    }
-                    _ => return Err(error.into()),
-                }
-            }
-        }
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for NonblockingOutput {
-    fn drop(&mut self) {
-        while unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.flags) } == -1 {
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                break;
-            }
-        }
-    }
-}
-
-/// Incremental renderer for `reservation list`. Rows are flushed as records
-/// arrive so Ctrl+C can stop a large listing without first buffering all rows.
-#[derive(Default)]
-struct ReservationListOutput {
-    row_written: bool,
-}
-
-impl ReservationListOutput {
-    fn push(
-        &mut self,
-        record: &ReservationRecord,
-        write_line: &mut impl FnMut(&str) -> Result<()>,
-    ) -> Result<()> {
-        for (subnet_id, entry) in &record.entries_by_subnet {
-            if !self.row_written {
-                write_line(&listing_header())?;
-            }
-            write_line(&format_listing_row(record, subnet_id, entry))?;
-            self.row_written = true;
-        }
-        Ok(())
-    }
+/// Rows for one reservation record, in subnet order.
+fn reservation_rows(record: &ReservationRecord) -> Vec<String> {
+    record
+        .entries_by_subnet
+        .iter()
+        .map(|(subnet_id, entry)| format_listing_row(record, subnet_id, entry))
+        .collect()
 }
 
 /// Render the reservation table printed by `reservation list`. The result has
@@ -533,9 +437,7 @@ impl ReservationListOutput {
 fn format_listing(records: &[ReservationRecord]) -> String {
     let mut rows = Vec::new();
     for record in records {
-        for (subnet_id, entry) in &record.entries_by_subnet {
-            rows.push(format_listing_row(record, subnet_id, entry));
-        }
+        rows.extend(reservation_rows(record));
     }
     if rows.is_empty() {
         return "no reservations".to_string();
@@ -548,7 +450,7 @@ fn format_listing(records: &[ReservationRecord]) -> String {
 
 fn listing_header() -> String {
     format!(
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
         "MAC", "SUBNET", "IP", "STATE", "HOSTNAME"
     )
 }
@@ -561,8 +463,8 @@ fn format_listing_row(
     let mut row = String::new();
     let _ = write!(
         row,
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
-        record.mac,
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
+        format::mac(record.mac),
         subnet_id,
         entry.ip,
         if entry.enabled { "enabled" } else { "disabled" },
@@ -579,36 +481,6 @@ mod tests {
     use dhxpro::model::ReservationEntry;
 
     use super::*;
-
-    #[test]
-    fn blocked_listing_output_observes_cancellation() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        let (_reader, writer) = UnixStream::pair().unwrap();
-        let output = NonblockingOutput::new(writer.as_raw_fd()).unwrap();
-        let block = [0u8; 4096];
-        loop {
-            let n = unsafe { libc::write(writer.as_raw_fd(), block.as_ptr().cast(), block.len()) };
-            if n == -1 {
-                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
-                break;
-            }
-            assert!(n > 0);
-        }
-        let cancelled = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(25));
-                cancelled.store(true, Ordering::Relaxed);
-            });
-            assert!(matches!(
-                output.write_all(b"row\n", &cancelled),
-                Err(Error::Cancelled)
-            ));
-        });
-    }
 
     fn entry(subnet: &str, ip: [u8; 4], enabled: bool, hostname: Option<&str>) -> ReservationEntry {
         ReservationEntry {
@@ -669,7 +541,7 @@ mod tests {
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "guest",
                 "10.20.0.60",
                 "disabled",
@@ -680,7 +552,7 @@ mod tests {
         assert_eq!(
             lines[2].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "lan",
                 "192.168.1.111",
                 "enabled",
@@ -691,7 +563,7 @@ mod tests {
         assert_eq!(
             lines[3].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee02",
+                "aa:bb:cc:dd:ee:02",
                 "lan",
                 "192.168.1.112",
                 "enabled",

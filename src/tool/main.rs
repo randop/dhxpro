@@ -1,14 +1,17 @@
 //! dhxtool: administration and diagnostics for dhxpro.
 //!
 //! `dhxpro` is the DHCP service only. Everything an operator runs by hand
-//! (reservation management, status, configuration checks, readiness probes and
-//! smoke tests) lives here.
+//! (reservation management, lease inspection, status, configuration checks,
+//! readiness probes and smoke tests) lives here.
 //!
-//! Reservation commands and `status` use the running service's local control
-//! socket when available. FeOxDB has no cross-process locking, so commands
-//! that must open the store take the same exclusive `<store>.lock` the service
-//! holds and only work while `dhxpro` is stopped.
+//! Reservation commands, lease listing and `status` use the running service's
+//! local control socket when available. FeOxDB has no cross-process locking,
+//! so commands that must open the store take the same exclusive `<store>.lock`
+//! the service holds and only work while `dhxpro` is stopped.
 
+mod format;
+mod lease;
+mod listing;
 mod reservation;
 mod utility;
 
@@ -24,7 +27,7 @@ use dhxpro::error::{Error, Result};
     name = "dhxtool",
     version,
     about = "Administration and diagnostics for the dhxpro DHCPv4 server",
-    after_help = "reservation and status use the running service's control socket when \
+    after_help = "reservation, lease and status use the running service's control socket when \
                   available. preflight and smoke-test open the store directly and need \
                   exclusive access: stop the dhxpro service first."
 )]
@@ -62,6 +65,12 @@ enum Command {
         #[command(subcommand)]
         command: reservation::Command,
     },
+
+    /// List stored DHCP leases.
+    Lease {
+        #[command(subcommand)]
+        command: lease::Command,
+    },
 }
 
 fn main() -> ExitCode {
@@ -84,6 +93,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Status => utility::status(&cli.config),
         Command::Mac { address } => utility::mac(&address),
         Command::Reservation { command } => reservation::run(&cli.config, command),
+        Command::Lease { command } => lease::run(&cli.config, command),
     }
 }
 
@@ -129,6 +139,17 @@ mod tests {
             cli.command,
             Command::Reservation {
                 command: reservation::Command::List
+            }
+        ));
+    }
+
+    #[test]
+    fn lease_list_parses() {
+        let cli = Cli::try_parse_from(["dhxtool", "lease", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Lease {
+                command: lease::Command::List
             }
         ));
     }

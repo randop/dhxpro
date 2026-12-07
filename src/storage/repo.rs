@@ -28,6 +28,40 @@ const SCAN_PAGE: usize = 4096;
 /// Hard cap protecting the embedded target from unbounded memory growth if the
 /// store is unexpectedly large.
 const SCAN_MAX_RECORDS: usize = 1_000_000;
+/// Records fetched per lease streaming page. Small pages keep first-row latency
+/// and peak memory low; the cursor continues in key order without sorting.
+pub const LEASE_SCAN_PAGE: usize = 64;
+
+/// Cursor for streaming lease records in store key order.
+///
+/// The cursor owns only the next key bound, not the records themselves, so a
+/// caller can release the server state lock between pages.
+pub struct LeaseScan {
+    start: Vec<u8>,
+    end: Vec<u8>,
+    done: bool,
+}
+
+impl LeaseScan {
+    pub fn new() -> Self {
+        let (start, end) = keys::prefix_bounds(keys::LEASE_PREFIX);
+        Self {
+            start,
+            end,
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+impl Default for LeaseScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
@@ -272,9 +306,7 @@ impl Repo {
         let Some(raw) = self.get_raw(key.as_bytes())? else {
             return Ok(None);
         };
-        let record: LeaseRecord = decode_record(&raw)?;
-        validate_lease(&record, mac, &key)?;
-        Ok(Some(record))
+        decode_lease(key.as_bytes(), &raw).map(Some)
     }
 
     pub fn put_lease(&self, record: &LeaseRecord) -> Result<()> {
@@ -289,14 +321,55 @@ impl Repo {
     }
 
     pub fn leases(&self) -> Result<Vec<LeaseRecord>> {
-        self.scan_prefix(keys::LEASE_PREFIX)?
-            .into_iter()
-            .map(|(key, raw)| {
-                let record: LeaseRecord = decode_record(&raw)?;
-                let mac = mac_from_key(&key, keys::LEASE_PREFIX)?;
-                validate_lease(&record, mac, &String::from_utf8_lossy(&key))?;
-                Ok(record)
-            })
+        let mut records = Vec::new();
+        self.for_each_lease(|record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// Stream leases in store key order, decoding one bounded page at a time.
+    /// No sort is applied; callers receive records as the store yields them.
+    pub fn for_each_lease(&self, mut visit: impl FnMut(LeaseRecord) -> Result<()>) -> Result<()> {
+        let mut scan = self.lease_scan();
+        loop {
+            let page = self.lease_page(&mut scan, LEASE_SCAN_PAGE)?;
+            if page.is_empty() {
+                break;
+            }
+            for record in page {
+                visit(record)?;
+            }
+            if scan.is_done() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lease_scan(&self) -> LeaseScan {
+        LeaseScan::new()
+    }
+
+    /// Fetch up to `limit` leases from `scan`, advancing the cursor. The caller
+    /// can hold a state lock only for this call and stream the returned page
+    /// after releasing it.
+    pub fn lease_page(&self, scan: &mut LeaseScan, limit: usize) -> Result<Vec<LeaseRecord>> {
+        if scan.done || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page = self.store.range_query(&scan.start, &scan.end, limit)?;
+        let page_len = page.len();
+        if page_len < limit {
+            scan.done = true;
+        } else if let Some((last_key, _)) = page.last() {
+            // range_query is inclusive; skip the last key on the next page.
+            scan.start.clone_from(last_key);
+            scan.start.push(0);
+        }
+        page.into_iter()
+            .map(|(key, raw)| decode_lease(&key, &raw))
             .collect()
     }
 
@@ -464,6 +537,13 @@ fn mac_from_key(key: &[u8], prefix: &str) -> Result<MacAddr> {
     let text = std::str::from_utf8(suffix)
         .map_err(|_| Error::State(format!("MAC key suffix for {prefix:?} is not UTF-8")))?;
     MacAddr::parse(text)
+}
+
+fn decode_lease(key: &[u8], raw: &[u8]) -> Result<LeaseRecord> {
+    let record: LeaseRecord = decode_record(raw)?;
+    let mac = mac_from_key(key, keys::LEASE_PREFIX)?;
+    validate_lease(&record, mac, &String::from_utf8_lossy(key))?;
+    Ok(record)
 }
 
 fn ip_from_key(key: &[u8], prefix: &str) -> Result<Ipv4Addr> {

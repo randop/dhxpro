@@ -24,7 +24,7 @@ use crate::model::{
     encode_record, IpOwner, JournalIntent, JournalOp, LeaseRecord, OwnerRole, ReservationRecord,
     SubnetMeta,
 };
-use crate::storage::repo::{Repo, StoreOptions};
+use crate::storage::repo::{LeaseScan, Repo, StoreOptions};
 
 /// Any wall clock before 2020-01-01 is treated as invalid. Starting with a
 /// bogus clock could otherwise expire every lease at once.
@@ -296,6 +296,21 @@ impl StateCoordinator {
 
     pub fn leases(&self) -> Result<Vec<LeaseRecord>> {
         self.repo.leases()
+    }
+
+    /// Stream leases in store key order without collecting or sorting them.
+    pub fn for_each_lease(&self, visit: impl FnMut(LeaseRecord) -> Result<()>) -> Result<()> {
+        self.repo.for_each_lease(visit)
+    }
+
+    pub fn lease_scan(&self) -> LeaseScan {
+        self.repo.lease_scan()
+    }
+
+    /// Fetch the next bounded lease page. The caller can drop the state lock
+    /// before sending it, keeping DHCP packet handling responsive.
+    pub fn lease_page(&self, scan: &mut LeaseScan, limit: usize) -> Result<Vec<LeaseRecord>> {
+        self.repo.lease_page(scan, limit)
     }
 
     pub fn owner(&self, ip: Ipv4Addr) -> Result<Option<IpOwner>> {
@@ -601,6 +616,46 @@ mod tests {
         assert!(coordinator.owner(ip).unwrap().is_some());
         assert!(coordinator.repo.intents().unwrap().is_empty());
         assert_eq!(coordinator.next_sequence, 2);
+    }
+
+    #[test]
+    fn streams_leases_in_bounded_pages_in_store_order() {
+        let mut coordinator = StateCoordinator::open_memory().unwrap();
+        let macs = [
+            MacAddr::parse("aabbccddee01").unwrap(),
+            MacAddr::parse("aabbccddee02").unwrap(),
+            MacAddr::parse("aabbccddee03").unwrap(),
+        ];
+        for (index, mac) in macs.iter().enumerate() {
+            let ip = Ipv4Addr::new(192, 168, 1, 100 + u8::try_from(index).unwrap());
+            let (ops, _) = sample_ops(*mac, ip, 1);
+            coordinator.apply(ops, 100).unwrap();
+        }
+
+        let mut streamed = Vec::new();
+        coordinator
+            .for_each_lease(|record| {
+                streamed.push(record.mac);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed, macs);
+
+        // A one-record page forces several cursor advances without collecting
+        // the complete listing.
+        let mut scan = coordinator.lease_scan();
+        let mut paged = Vec::new();
+        loop {
+            let page = coordinator.lease_page(&mut scan, 1).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            paged.extend(page.into_iter().map(|record| record.mac));
+            if scan.is_done() {
+                break;
+            }
+        }
+        assert_eq!(paged, macs);
     }
 
     #[test]

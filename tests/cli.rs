@@ -3,6 +3,7 @@
 //! temporary on-disk store, so these also prove that state persists between
 //! tool runs and that the exclusive store lock is honoured.
 
+use std::net::Ipv4Addr;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -12,8 +13,13 @@ use tempfile::TempDir;
 
 use dhxpro::config::Config;
 use dhxpro::control::ControlServer;
+use dhxpro::keys;
+use dhxpro::mac::MacAddr;
+use dhxpro::model::{
+    encode_record, IpOwner, JournalOp, LeaseEntry, LeaseRecord, LeaseState, OwnerRole,
+};
 use dhxpro::server::DhcpServer;
-use dhxpro::storage::{StoreLock, StoreOptions};
+use dhxpro::storage::{StateCoordinator, StoreLock, StoreOptions};
 
 const DHXPRO: &str = env!("CARGO_BIN_EXE_dhxpro");
 const DHXTOOL: &str = env!("CARGO_BIN_EXE_dhxtool");
@@ -113,6 +119,56 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Seed one durable active lease (and its IP-owner index entry) while no
+/// service owns the store. The timestamps are far in the future so the lease
+/// remains live for the duration of the test.
+fn seed_lease(fx: &Fixture, mac: &str, subnet: &str, ip: Ipv4Addr, hostname: &str) {
+    let config = Config::load(&fx.config).unwrap();
+    let options = StoreOptions::from_config(&config.storage);
+    let mut coordinator = StateCoordinator::open(&options).unwrap();
+    let mac = MacAddr::parse(mac).unwrap();
+    let now = 3_999_996_400;
+    let expires_at = 4_000_000_000;
+    let mut record = LeaseRecord {
+        mac,
+        ..Default::default()
+    };
+    record.entries_by_subnet.insert(
+        subnet.to_string(),
+        LeaseEntry {
+            subnet_id: subnet.to_string(),
+            ip,
+            client_id: None,
+            hostname: Some(hostname.to_string()),
+            state: LeaseState::Active,
+            lease_started_at: now,
+            lease_expires_at: expires_at,
+            offer_expires_at: 0,
+            declined_until: 0,
+            generation: 1,
+            updated_at: now,
+        },
+    );
+    let owner = IpOwner {
+        ip,
+        subnet_id: subnet.to_string(),
+        mac,
+        role: OwnerRole::Lease,
+        generation: 1,
+        expires_at,
+        updated_at: now,
+    };
+    coordinator
+        .apply(
+            vec![
+                JournalOp::put(keys::lease_key(mac), encode_record(&record).unwrap()),
+                JournalOp::put(keys::ip_owner_key(ip), encode_record(&owner).unwrap()),
+            ],
+            now,
+        )
+        .unwrap();
+}
+
 #[test]
 fn reservation_lifecycle_persists_across_tool_runs() {
     let fx = Fixture::new();
@@ -137,7 +193,7 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     ]);
     assert_eq!(
         added.trim(),
-        "reservation added: aabbccddee01 subnet \"lan\" -> 192.168.1.111"
+        "reservation added: aa:bb:cc:dd:ee:01 subnet \"lan\" -> 192.168.1.111"
     );
 
     // A fresh process sees what the previous one committed.
@@ -145,7 +201,13 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     let row: Vec<&str> = listing.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(
         &row[..5],
-        ["aabbccddee01", "lan", "192.168.1.111", "enabled", "printer"]
+        [
+            "aa:bb:cc:dd:ee:01",
+            "lan",
+            "192.168.1.111",
+            "enabled",
+            "printer"
+        ]
     );
 
     let duplicate = fx.tool_err(&[
@@ -175,7 +237,7 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     let row: Vec<&str> = listing.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(
         &row[..5],
-        ["aabbccddee01", "lan", "192.168.1.112", "enabled", "-"]
+        ["aa:bb:cc:dd:ee:01", "lan", "192.168.1.112", "enabled", "-"]
     );
 
     fx.tool_ok(&["reservation", "disable", "--mac", mac, "--subnet", "lan"]);
@@ -279,11 +341,11 @@ fn reservation_commands_use_the_running_service_control_socket() {
     ]);
     assert_eq!(
         added.trim(),
-        "reservation added: aabbccddee01 subnet \"lan\" -> 192.168.1.111"
+        "reservation added: aa:bb:cc:dd:ee:01 subnet \"lan\" -> 192.168.1.111"
     );
 
     let listing = fx.tool_ok(&["reservation", "list"]);
-    assert!(listing.contains("aabbccddee01"), "{listing}");
+    assert!(listing.contains("aa:bb:cc:dd:ee:01"), "{listing}");
     assert!(listing.contains("192.168.1.111"), "{listing}");
     {
         let guard = server.lock().unwrap();
@@ -340,6 +402,43 @@ fn reservation_commands_use_the_running_service_control_socket() {
         fx.tool_ok(&["reservation", "list"]).trim(),
         "no reservations"
     );
+}
+
+#[test]
+fn lease_listing_reports_stored_leases_offline_and_online() {
+    let fx = Fixture::new();
+    assert_eq!(fx.tool_ok(&["lease", "list"]).trim(), "no leases");
+
+    seed_lease(
+        &fx,
+        "AA:BB:CC:DD:EE:02",
+        "lan",
+        Ipv4Addr::new(192, 168, 1, 120),
+        "printer",
+    );
+    let offline = fx.tool_ok(&["lease", "list"]);
+    let lines: Vec<&str> = offline.lines().collect();
+    assert_eq!(lines.len(), 2, "{offline}");
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["MAC", "SUBNET", "IP", "STATE", "EXPIRES", "HOSTNAME", "UPDATED"]
+    );
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        [
+            "aa:bb:cc:dd:ee:02",
+            "lan",
+            "192.168.1.120",
+            "active",
+            "4000000000",
+            "printer",
+            "3999996400"
+        ]
+    );
+
+    // The online path streams the same listing through the control socket.
+    let (_server, _control) = running_service(&fx);
+    assert_eq!(fx.tool_ok(&["lease", "list"]), offline);
 }
 
 #[test]
@@ -433,7 +532,7 @@ fn smoke_test_runs_storage_and_io_uring_probes() {
 #[test]
 fn mac_utility_normalizes_and_shows_store_keys() {
     let stdout = text(&run(DHXTOOL, &["mac", "AABB.CCDD.EEFF"]).stdout);
-    assert!(stdout.contains("mac: aabbccddeeff"), "{stdout}");
+    assert!(stdout.contains("mac: aa:bb:cc:dd:ee:ff"), "{stdout}");
     assert!(
         stdout.contains("reservation key: dhxpro:reservation:v1:aabbccddeeff"),
         "{stdout}"
@@ -460,6 +559,7 @@ fn tool_help_lists_every_command() {
         "status",
         "mac",
         "reservation",
+        "lease",
     ] {
         assert!(help.contains(command), "missing {command}: {help}");
     }
@@ -475,7 +575,7 @@ fn service_takes_no_commands() {
     );
     assert!(help.contains("dhxtool"), "{help}");
 
-    for command in ["serve", "preflight", "reservation"] {
+    for command in ["serve", "preflight", "reservation", "lease"] {
         let output = run(DHXPRO, &["--config", "/nonexistent.yaml", command]);
         assert!(!output.status.success(), "{command} was accepted");
         let stderr = text(&output.stderr);

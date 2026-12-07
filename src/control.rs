@@ -12,11 +12,11 @@
 //! administer the server.
 //!
 //! Requests are handled by a dedicated thread that locks the same
-//! [`DhcpServer`] the io_uring loop uses. Reservation listing sends its data
-//! frames with io_uring, while the client receives and decodes them through its
-//! own ring. A reservation mutation and a DHCP packet therefore never observe
-//! partially applied state; the service's durable redo journal still provides
-//! crash recovery.
+//! [`DhcpServer`] the io_uring loop uses. Reservation and lease listing send
+//! their data frames with io_uring, while the client receives and decodes them
+//! through its own ring. A reservation mutation and a DHCP packet therefore
+//! never observe partially applied state; the service's durable redo journal
+//! still provides crash recovery.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -37,8 +37,9 @@ use serde::{Deserialize, Serialize};
 use crate::admin;
 use crate::error::{Error, Result};
 use crate::mac::MacAddr;
-use crate::model::ReservationRecord;
+use crate::model::{LeaseRecord, ReservationRecord};
 use crate::server::DhcpServer;
+use crate::storage::{LeaseScan, LEASE_SCAN_PAGE};
 use crate::uring::{ControlSocketUring, Inactivity};
 
 /// Version of the request/response vocabulary. `dhxtool` refuses to operate
@@ -53,7 +54,7 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 // Postcard encodes a chunk's variant, boolean and byte length in at most
 // 1 + 1 + 3 bytes at this frame size.
-const MAX_RESERVATION_CHUNK_LEN: usize = MAX_FRAME_LEN - 5;
+const MAX_RECORD_CHUNK_LEN: usize = MAX_FRAME_LEN - 5;
 
 /// How long the listener sleeps between non-blocking `accept` calls. Bounds
 /// both idle wakeups and shutdown latency for the control thread.
@@ -106,6 +107,8 @@ pub enum Request {
         mac: MacAddr,
         subnet: String,
     },
+    /// Stream all stored lease records in store key order.
+    ListLeases,
 }
 
 /// Runtime summary returned by [`Request::Status`].
@@ -143,6 +146,58 @@ pub enum Response {
         message: String,
     },
     ReservationsEnd,
+    /// A fragment of one postcard-encoded lease record.
+    ///
+    /// New response variants are appended so the postcard discriminants of
+    /// existing responses stay stable.
+    LeaseChunk {
+        end_of_record: bool,
+        bytes: Vec<u8>,
+    },
+    LeasesEnd,
+}
+
+/// Which streamed record collection a request or response belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingKind {
+    Reservations,
+    Leases,
+}
+
+impl ListingKind {
+    fn name(self) -> &'static str {
+        match self {
+            ListingKind::Reservations => "reservation",
+            ListingKind::Leases => "lease",
+        }
+    }
+
+    fn request(self) -> Request {
+        match self {
+            ListingKind::Reservations => Request::ListReservations,
+            ListingKind::Leases => Request::ListLeases,
+        }
+    }
+
+    fn chunk(self, end_of_record: bool, bytes: Vec<u8>) -> Response {
+        match self {
+            ListingKind::Reservations => Response::ReservationChunk {
+                end_of_record,
+                bytes,
+            },
+            ListingKind::Leases => Response::LeaseChunk {
+                end_of_record,
+                bytes,
+            },
+        }
+    }
+
+    fn end(self) -> Response {
+        match self {
+            ListingKind::Reservations => Response::ReservationsEnd,
+            ListingKind::Leases => Response::LeasesEnd,
+        }
+    }
 }
 
 // The control thread shares the server with the io_uring loop behind a mutex.
@@ -351,7 +406,19 @@ fn serve_connection(
         }
 
         if request == Request::ListReservations {
-            if !serve_reservations(&mut stream, server, shutdown)? {
+            if !serve_listing(
+                &mut stream,
+                server,
+                shutdown,
+                ListingKind::Reservations,
+                |server| admin::list_reservations(server.coordinator()),
+            )? {
+                break;
+            }
+            continue;
+        }
+        if request == Request::ListLeases {
+            if !serve_lease_listing(&mut stream, server, shutdown)? {
                 break;
             }
             continue;
@@ -398,16 +465,18 @@ fn authenticate_peer(stream: &UnixStream, service_uid: libc::uid_t) -> Result<()
     Ok(())
 }
 
-fn serve_reservations(
+fn serve_listing<T: Serialize>(
     stream: &mut UnixStream,
     server: &Mutex<DhcpServer>,
     shutdown: &AtomicBool,
+    kind: ListingKind,
+    snapshot: impl FnOnce(&DhcpServer) -> Result<Vec<T>>,
 ) -> Result<bool> {
-    let snapshot = server
+    let records = server
         .lock()
         .map_err(|_| Error::control("server state lock is poisoned"))
-        .and_then(|guard| admin::list(guard.coordinator()));
-    let records = match snapshot {
+        .and_then(|guard| snapshot(&guard));
+    let records = match records {
         Ok(records) => records,
         Err(error) => {
             write_frame(
@@ -421,37 +490,96 @@ fn serve_reservations(
     };
 
     // The snapshot is consistent and the server lock is released before any
-    // socket I/O. Reservation frames themselves are sent with io_uring.
+    // socket I/O. Listing frames themselves are sent with io_uring.
     let mut transport = ControlSocketUring::new(stream.as_raw_fd())?;
     for record in records {
-        let encoded = postcard::to_allocvec(&record)
-            .map_err(|error| Error::control(format!("failed to encode reservation: {error}")))?;
-        let mut chunks = encoded.chunks(MAX_RESERVATION_CHUNK_LEN).peekable();
-        while let Some(bytes) = chunks.next() {
-            if shutdown.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
-            let response = Response::ReservationChunk {
-                end_of_record: chunks.peek().is_none(),
-                bytes: bytes.to_vec(),
-            };
-            if !write_frame_uring(
-                &mut transport,
-                &response,
-                shutdown,
-                CONNECTION_WRITE_TIMEOUT,
-            )? {
-                // A closed client or daemon shutdown cancels the transfer.
-                return Ok(false);
-            }
+        if !write_record_frames(&mut transport, kind, &record, shutdown)? {
+            return Ok(false);
         }
     }
     write_frame_uring(
         &mut transport,
-        &Response::ReservationsEnd,
+        &kind.end(),
         shutdown,
         CONNECTION_WRITE_TIMEOUT,
     )
+}
+
+/// Stream leases in store key order without collecting or sorting the full
+/// listing. Each page is fetched under the server state lock, then sent after
+/// releasing it, so DHCP packet handling stays responsive and peak memory is
+/// bounded by one page.
+fn serve_lease_listing(
+    stream: &mut UnixStream,
+    server: &Mutex<DhcpServer>,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    let mut scan = LeaseScan::new();
+    let mut transport = ControlSocketUring::new(stream.as_raw_fd())?;
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let (page, done) = {
+            let guard = server
+                .lock()
+                .map_err(|_| Error::control("server state lock is poisoned"))?;
+            let page = guard.coordinator().lease_page(&mut scan, LEASE_SCAN_PAGE);
+            (page, scan.is_done())
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                write_frame(
+                    stream,
+                    &Response::Error {
+                        message: error.to_string(),
+                    },
+                )?;
+                return Ok(false);
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        for record in page {
+            if !write_record_frames(&mut transport, ListingKind::Leases, &record, shutdown)? {
+                return Ok(false);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    write_frame_uring(
+        &mut transport,
+        &Response::LeasesEnd,
+        shutdown,
+        CONNECTION_WRITE_TIMEOUT,
+    )
+}
+
+fn write_record_frames<T: Serialize>(
+    transport: &mut ControlSocketUring,
+    kind: ListingKind,
+    record: &T,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    let encoded = postcard::to_allocvec(record).map_err(|error| {
+        Error::control(format!("failed to encode {} record: {error}", kind.name()))
+    })?;
+    let mut chunks = encoded.chunks(MAX_RECORD_CHUNK_LEN).peekable();
+    while let Some(bytes) = chunks.next() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let response = kind.chunk(chunks.peek().is_none(), bytes.to_vec());
+        if !write_frame_uring(transport, &response, shutdown, CONNECTION_WRITE_TIMEOUT)? {
+            // A closed client or daemon shutdown cancels the transfer.
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn handle_request(server: &Mutex<DhcpServer>, request: Request) -> Response {
@@ -550,9 +678,12 @@ fn admin_response(server: &mut DhcpServer, request: Request) -> Response {
         Request::RemoveReservation { mac, subnet } => {
             admin::remove(coordinator, mac, &subnet, now).map(|_| Response::Ok)
         }
-        Request::Hello { .. } | Request::Status | Request::ListReservations => Err(
-            Error::control_protocol("request was handled on the wrong path".to_string()),
-        ),
+        Request::Hello { .. }
+        | Request::Status
+        | Request::ListReservations
+        | Request::ListLeases => Err(Error::control_protocol(
+            "request was handled on the wrong path".to_string(),
+        )),
     };
     match result {
         Ok(response) => response,
@@ -570,12 +701,12 @@ pub struct ControlClient {
 
 // An unfinished stream leaves the connection out of sync, even if the
 // visitor exits by unwinding. Shutdown notifies the peer immediately.
-struct ReservationSession<'a> {
+struct StreamSession<'a> {
     stream: &'a UnixStream,
     complete: bool,
 }
 
-impl Drop for ReservationSession<'_> {
+impl Drop for StreamSession<'_> {
     fn drop(&mut self) {
         if !self.complete {
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -677,11 +808,12 @@ impl ControlClient {
     }
 
     /// Exchange one frame without interpreting a [`Response::Error`].
-    /// Use [`Self::list_reservations`] for the streamed listing.
+    /// Use [`Self::list_reservations`] or [`Self::list_leases`] for streamed
+    /// listings.
     pub fn call(&mut self, request: &Request) -> Result<Response> {
-        if *request == Request::ListReservations {
+        if matches!(request, Request::ListReservations | Request::ListLeases) {
             return Err(Error::control_protocol(
-                "use stream_reservations to consume streamed replies incrementally",
+                "use stream_reservations or stream_leases to consume streamed replies incrementally",
             ));
         }
         write_frame(&mut self.stream, request)?;
@@ -728,9 +860,53 @@ impl ControlClient {
     pub fn stream_reservations_cancellable(
         &mut self,
         cancelled: &AtomicBool,
-        mut on_record: impl FnMut(ReservationRecord) -> Result<()>,
+        on_record: impl FnMut(ReservationRecord) -> Result<()>,
     ) -> Result<()> {
-        let mut session = ReservationSession {
+        self.stream_records(ListingKind::Reservations, cancelled, on_record)
+    }
+
+    /// Read the complete lease listing in store key order.
+    ///
+    /// This convenience buffers every record. Use [`Self::stream_leases`] to
+    /// render incrementally without collecting the listing.
+    pub fn list_leases(&mut self) -> Result<Vec<LeaseRecord>> {
+        let mut records = Vec::new();
+        self.stream_leases(|record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// Receive lease records incrementally in store key order. The callback
+    /// runs once per complete record, so callers do not need to buffer the
+    /// complete listing. Returning an error closes the socket, which tells
+    /// dhxpro to stop sending.
+    pub fn stream_leases(
+        &mut self,
+        on_record: impl FnMut(LeaseRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_leases_cancellable(&AtomicBool::new(false), on_record)
+    }
+
+    /// Like [Self::stream_leases], with a flag the caller can set to interrupt
+    /// socket I/O. The callback can also check the flag if it blocks. This
+    /// method does not install process signal handlers.
+    pub fn stream_leases_cancellable(
+        &mut self,
+        cancelled: &AtomicBool,
+        on_record: impl FnMut(LeaseRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_records(ListingKind::Leases, cancelled, on_record)
+    }
+
+    fn stream_records<T: DeserializeOwned>(
+        &mut self,
+        kind: ListingKind,
+        cancelled: &AtomicBool,
+        mut on_record: impl FnMut(T) -> Result<()>,
+    ) -> Result<()> {
+        let mut session = StreamSession {
             stream: &self.stream,
             complete: false,
         };
@@ -740,29 +916,31 @@ impl ControlClient {
         let mut transport = ControlSocketUring::new(session.stream.as_raw_fd())?;
         if !write_frame_uring(
             &mut transport,
-            &Request::ListReservations,
+            &kind.request(),
             cancelled,
             CLIENT_IO_TIMEOUT,
         )? {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            return Err(Error::control_protocol(
-                "control connection closed while requesting reservation streaming",
-            ));
+            return Err(Error::control_protocol(format!(
+                "control connection closed while requesting {} streaming",
+                kind.name()
+            )));
         }
         let mut pending = Vec::new();
         loop {
             let response = read_frame_uring(&mut transport, cancelled)?.ok_or_else(|| {
-                Error::control_protocol(
-                    "dhxpro closed the control connection during reservation streaming",
-                )
+                Error::control_protocol(format!(
+                    "dhxpro closed the control connection during {} streaming",
+                    kind.name()
+                ))
             })?;
             match response {
                 Response::ReservationChunk {
                     end_of_record,
                     bytes,
-                } if !bytes.is_empty() => {
+                } if kind == ListingKind::Reservations && !bytes.is_empty() => {
                     pending.extend_from_slice(&bytes);
                     if end_of_record {
                         let record = decode_frame(&pending)?;
@@ -770,15 +948,33 @@ impl ControlClient {
                         on_record(record)?;
                     }
                 }
-                Response::ReservationsEnd if pending.is_empty() => {
+                Response::LeaseChunk {
+                    end_of_record,
+                    bytes,
+                } if kind == ListingKind::Leases && !bytes.is_empty() => {
+                    pending.extend_from_slice(&bytes);
+                    if end_of_record {
+                        let record = decode_frame(&pending)?;
+                        pending.clear();
+                        on_record(record)?;
+                    }
+                }
+                Response::ReservationsEnd
+                    if kind == ListingKind::Reservations && pending.is_empty() =>
+                {
+                    session.complete = true;
+                    return Ok(());
+                }
+                Response::LeasesEnd if kind == ListingKind::Leases && pending.is_empty() => {
                     session.complete = true;
                     return Ok(());
                 }
                 Response::Error { message } => return Err(Error::Remote(message)),
                 _ => {
-                    return Err(Error::control_protocol(
-                        "invalid reservation stream response",
-                    ))
+                    return Err(Error::control_protocol(format!(
+                        "invalid {} stream response",
+                        kind.name()
+                    )))
                 }
             }
         }
@@ -955,6 +1151,8 @@ impl FrameReader {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::keys;
+    use crate::model::{encode_record, JournalOp, LeaseEntry, LeaseState};
     use crate::storage::{Clock, StateCoordinator};
     use std::sync::Mutex;
 
@@ -982,6 +1180,26 @@ mod tests {
 
     fn reservations(client: &mut ControlClient) -> Vec<ReservationRecord> {
         client.list_reservations().unwrap()
+    }
+
+    fn leases(client: &mut ControlClient) -> Vec<LeaseRecord> {
+        client.list_leases().unwrap()
+    }
+
+    fn lease_entry(subnet: &str, ip: Ipv4Addr, hostname: Option<String>) -> LeaseEntry {
+        LeaseEntry {
+            subnet_id: subnet.to_string(),
+            ip,
+            client_id: None,
+            hostname,
+            state: LeaseState::Active,
+            lease_started_at: 1000,
+            lease_expires_at: 4600,
+            offer_expires_at: 0,
+            declined_until: 0,
+            generation: 1,
+            updated_at: 1000,
+        }
     }
 
     #[test]
@@ -1077,7 +1295,7 @@ mod tests {
         }
 
         let records = reservations(&mut client);
-        assert!(postcard::to_allocvec(&records[0]).unwrap().len() > MAX_RESERVATION_CHUNK_LEN);
+        assert!(postcard::to_allocvec(&records[0]).unwrap().len() > MAX_RECORD_CHUNK_LEN);
         assert_eq!(
             records.iter().map(|record| record.mac).collect::<Vec<_>>(),
             [first, second]
@@ -1097,16 +1315,134 @@ mod tests {
     }
 
     #[test]
+    fn streams_multi_frame_lease_records_in_store_order() {
+        let (_dir, socket, server) = test_server();
+        let _control = ControlServer::start(Arc::clone(&server)).unwrap();
+        let first = MacAddr::parse("aabbccddee01").unwrap();
+        let second = MacAddr::parse("aabbccddee02").unwrap();
+        // The two entries for `first` fill one journal value, leaving less
+        // space than the wire chunk header needs.
+        let hostname = "x".repeat(crate::model::MAX_JOURNAL_VALUE_LEN / 2 - 34);
+        {
+            let mut guard = server.lock().unwrap();
+            let (coordinator, _, now) = guard.admin_parts();
+            for (mac, entries) in [
+                (second, vec![("lan", Ipv4Addr::new(192, 168, 1, 112))]),
+                (
+                    first,
+                    vec![
+                        ("lan", Ipv4Addr::new(192, 168, 1, 111)),
+                        ("guest", Ipv4Addr::new(10, 20, 0, 111)),
+                    ],
+                ),
+            ] {
+                let mut record = LeaseRecord {
+                    mac,
+                    ..Default::default()
+                };
+                for (subnet, ip) in entries {
+                    record.entries_by_subnet.insert(
+                        subnet.to_string(),
+                        lease_entry(subnet, ip, Some(hostname.clone())),
+                    );
+                }
+                coordinator
+                    .apply(
+                        vec![JournalOp::put(
+                            keys::lease_key(mac),
+                            encode_record(&record).unwrap(),
+                        )],
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let records = leases(&mut client);
+        assert!(postcard::to_allocvec(&records[0]).unwrap().len() > MAX_RECORD_CHUNK_LEN);
+        assert_eq!(
+            records.iter().map(|record| record.mac).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(records[0].entries_by_subnet.len(), 2);
+        assert_eq!(records[1].entries_by_subnet.len(), 1);
+        for entry in records
+            .iter()
+            .flat_map(|record| record.entries_by_subnet.values())
+        {
+            assert_eq!(entry.hostname.as_deref(), Some(hostname.as_str()));
+        }
+        assert!(matches!(
+            call(&mut client, Request::Status),
+            Response::Status(_)
+        ));
+    }
+
+    #[test]
+    fn streams_all_lease_pages_in_store_order() {
+        let (_dir, socket, server) = test_server();
+        let _control = ControlServer::start(Arc::clone(&server)).unwrap();
+        let total = LEASE_SCAN_PAGE + 3;
+        let mut expected = Vec::with_capacity(total);
+        {
+            let mut guard = server.lock().unwrap();
+            let (coordinator, _, now) = guard.admin_parts();
+            for index in 0..total {
+                let mac = MacAddr::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, index as u8]);
+                let ip = Ipv4Addr::new(192, 168, 1, 100 + index as u8);
+                let mut record = LeaseRecord {
+                    mac,
+                    ..Default::default()
+                };
+                record
+                    .entries_by_subnet
+                    .insert("lan".to_string(), lease_entry("lan", ip, None));
+                coordinator
+                    .apply(
+                        vec![JournalOp::put(
+                            keys::lease_key(mac),
+                            encode_record(&record).unwrap(),
+                        )],
+                        now,
+                    )
+                    .unwrap();
+                expected.push(mac);
+            }
+        }
+
+        let mut client = ControlClient::connect(&socket).unwrap();
+        let mut streamed = Vec::with_capacity(total);
+        client
+            .stream_leases(|record| {
+                streamed.push(record.mac);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed, expected);
+        assert!(streamed.len() > LEASE_SCAN_PAGE);
+        assert!(matches!(
+            call(&mut client, Request::Status),
+            Response::Status(_)
+        ));
+    }
+
+    #[test]
     fn cancelling_a_reservation_stream_closes_the_socket_and_keeps_server_available() {
-        assert_abandoned_listing_closes_socket(false);
+        assert_abandoned_listing_closes_socket(ListingKind::Reservations, false);
     }
 
     #[test]
     fn unwinding_a_reservation_visitor_closes_the_socket() {
-        assert_abandoned_listing_closes_socket(true);
+        assert_abandoned_listing_closes_socket(ListingKind::Reservations, true);
     }
 
-    fn assert_abandoned_listing_closes_socket(panic_in_visitor: bool) {
+    #[test]
+    fn cancelling_a_lease_stream_closes_the_socket_and_keeps_server_available() {
+        assert_abandoned_listing_closes_socket(ListingKind::Leases, false);
+    }
+
+    fn assert_abandoned_listing_closes_socket(kind: ListingKind, panic_in_visitor: bool) {
         let (_dir, socket, server) = test_server();
         let listener = UnixListener::bind(&socket).unwrap();
         let (eof_tx, eof_rx) = std::sync::mpsc::channel();
@@ -1118,17 +1454,16 @@ mod tests {
                 assert!(matches!(hello, Request::Hello { .. }));
                 write_frame(&mut peer, &handle_request(&server, hello)).unwrap();
                 assert_eq!(
-                    read_frame(&mut peer).unwrap(),
-                    Some(Request::ListReservations)
+                    read_frame::<_, Request>(&mut peer).unwrap(),
+                    Some(kind.request())
                 );
-                write_frame(
-                    &mut peer,
-                    &Response::ReservationChunk {
-                        end_of_record: true,
-                        bytes: postcard::to_allocvec(&ReservationRecord::default()).unwrap(),
-                    },
-                )
-                .unwrap();
+                let bytes = match kind {
+                    ListingKind::Reservations => {
+                        postcard::to_allocvec(&ReservationRecord::default()).unwrap()
+                    }
+                    ListingKind::Leases => postcard::to_allocvec(&LeaseRecord::default()).unwrap(),
+                };
+                write_frame(&mut peer, &kind.chunk(true, bytes)).unwrap();
 
                 let eof = peer.read(&mut [0]);
                 let saw_eof = matches!(eof, Ok(0));
@@ -1140,16 +1475,25 @@ mod tests {
 
             let mut client = ControlClient::connect(&socket).unwrap();
             if panic_in_visitor {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    client
-                        .stream_reservations(|_| panic!("visitor unwound"))
-                        .unwrap();
-                }));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
+                        ListingKind::Reservations => client
+                            .stream_reservations(|_| panic!("visitor unwound"))
+                            .unwrap(),
+                        ListingKind::Leases => {
+                            client.stream_leases(|_| panic!("visitor unwound")).unwrap()
+                        }
+                    }));
                 assert!(result.is_err());
             } else {
-                let error = client
-                    .stream_reservations(|_| Err(Error::Cancelled))
-                    .unwrap_err();
+                let error = match kind {
+                    ListingKind::Reservations => client
+                        .stream_reservations(|_| Err(Error::Cancelled))
+                        .unwrap_err(),
+                    ListingKind::Leases => {
+                        client.stream_leases(|_| Err(Error::Cancelled)).unwrap_err()
+                    }
+                };
                 assert!(matches!(error, Error::Cancelled), "{error}");
             }
             assert!(eof_rx.recv_timeout(Duration::from_secs(3)).unwrap());
@@ -1170,6 +1514,7 @@ mod tests {
         let mut client = ControlClient::connect(&socket).unwrap();
         assert_eq!(client.server_version(), env!("CARGO_PKG_VERSION"));
         assert!(reservations(&mut client).is_empty());
+        assert!(leases(&mut client).is_empty());
 
         let mac = MacAddr::parse("aabbccddee01").unwrap();
         assert_eq!(
