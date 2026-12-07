@@ -42,15 +42,17 @@ The project builds two static executables from one crate:
   durable journaled mutations). It is shared by the control channel, the
   offline `dhxtool` path and the service's tests.
 - `src/control.rs` is the local Unix-socket RPC between `dhxpro` and
-  `dhxtool`. It uses a length-prefixed postcard frame and dispatches each
-  request to `src/admin.rs` while holding the same server state lock the
-  io_uring loop uses.
+  `dhxtool`. It uses length-prefixed postcard frames, applies mutations under
+  the same server state lock the io_uring loop uses, and streams reservation
+  snapshots after releasing that lock.
+- `src/uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations
+  used by the reservation-list control stream.
 - `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
   error reporting), `reservation.rs` and `utility.rs`.
 
 `dhxtool preflight` and `dhxtool smoke-test` create an io_uring instance,
-verify `RECVMSG`, `SENDMSG`, `TIMEOUT`, `ASYNC_CANCEL` and `IP_PKTINFO`, and
-perform a loopback exchange. `dhxpro` runs the same probe at startup, before
+verify `RECVMSG`, `SENDMSG`, `RECV`, `SEND`, `TIMEOUT`, `ASYNC_CANCEL` and
+`IP_PKTINFO`, and perform a loopback exchange. `dhxpro` runs the same probe at startup, before
 opening the store and binding port 67, and fails startup if any capability is
 unavailable. Required capabilities are never replaced by another backend.
 
@@ -103,18 +105,28 @@ exclusive store lock are unchanged. The io_uring event loop never holds the
 state lock while waiting for completions, so management stays responsive
 between packets.
 
-The control socket uses blocking `std::os::unix::net` streams on its own
-thread; this does not touch the io_uring DHCP path. The wire format is one
-4-byte big-endian length followed by a postcard-encoded request or response.
+The control listener, handshake and small management RPCs use
+`std::os::unix::net` streams on the dedicated control thread. Reservation
+listing uses `io_uring` `RECV`/`SEND` operations on both `dhxpro` and
+`dhxtool`; the rest of the DHCP io_uring event loop remains independent. Each
+stream operation has a short ring timeout so daemon shutdown and client
+cancellation can cancel and reap outstanding socket operations. The wire
+format is one 4-byte big-endian length followed by a postcard-encoded request
+or response.
 
 The first frame must be a protocol handshake; `dhxtool` refuses to operate
 against a different control protocol version. Both binaries must be upgraded
 together to use protocol v1. The protocol version remains 1 unless the user
 explicitly commands a change; feature work does not bump it. Frames are capped
 at 1 MiB, and the daemon allows
-about five seconds to receive each complete request. Reservation listings stream
-a snapshot sorted by MAC, with large records split across frames. The state
-lock is released before streaming begins.
+about five seconds to receive each complete request. Reservation listings
+stream a snapshot sorted by MAC, with large records split across frames. The
+state lock is released before streaming begins. `dhxtool` decodes and renders
+records incrementally rather than collecting the complete response. Ctrl+C or
+SIGTERM cancels the client-side read and closes the socket; process termination
+also closes the socket, causing the daemon to stop its pending send. The daemon
+checks its shutdown flag during the stream and cancels pending ring operations
+before releasing their buffers.
 
 The socket defaults to `/run/dhxpro.sock` and has mode `0600`. The daemon
 also checks that each connecting peer has the same effective UID before reading
@@ -178,8 +190,8 @@ cargo test --no-run --target armv7-unknown-linux-musleabihf
 Target requirements and assumptions:
 
 - ARMv7-A, little-endian, EABI5 hard-float, static musl runtime.
-- Linux kernel with `CONFIG_IO_URING=y` and the `RECVMSG`, `SENDMSG`, `TIMEOUT`
-  and `ASYNC_CANCEL` operations used by the event loop.
+- Linux kernel with `CONFIG_IO_URING=y` and the `RECVMSG`, `SENDMSG`, `RECV`,
+  `SEND`, `TIMEOUT` and `ASYNC_CANCEL` operations used by DHCP and control I/O.
 - `IP_PKTINFO` ancillary data on the DHCP receive path.
 - A writable persistent filesystem for `storage.path`; the store file is
   preallocated to `storage.file_size_mib` and must fit on that filesystem.
@@ -315,6 +327,28 @@ MAC input accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
 subnet CIDR and must not be the server identifier, a relay gateway, an
 exclusion, another reservation or a live dynamic lease. Disabled reservations
 remain stored but do not claim their address and are never allocated.
+
+Reservation listing now streams records over Unix sockets using io_uring. The client can cancel a stream, and dhxtool renders records incrementally for online and offline backends.
+
+|Layer / File(s)|Summary|
+|:---|:---|
+|**io_uring transport and requirements** <br> `src/control_uring.rs`, `src/lib.rs`, `src/net.rs`, `ARCHITECTURE.md`|Adds cancellable socket I/O with RECV, SEND, TIMEOUT, and ASYNC_CANCEL support checks. Updates the architecture description of the stream and kernel requirements.|
+|**Control protocol streaming** <br> `src/error.rs`, `src/control.rs`, `tests/cli.rs`|Adds server-side frame sending and a callback-based client stream. Handles cancellation, frame validation, remote errors, and premature closure. Adds a cancellation test and updates the CLI test description.|
+|**Incremental listing output** <br> `src/tool/reservation.rs`, `src/tool/main.rs`, `Cargo.toml`|Online and offline backends pass records to a visitor. The CLI writes and flushes rows incrementally, prints `no reservations` for an empty listing, and maps cancellation to exit code 130. The package version changes to `0.1.2`.|
+
+### Sequence Diagram(s)
+
+```mermaid
+sequenceDiagram
+  participant dhxtool
+  participant ControlClient
+  participant ControlSocketUring
+  participant Daemon
+  dhxtool->>ControlClient: Request reservation stream
+  ControlClient->>ControlSocketUring: Receive reservation frames
+  Daemon->>ControlSocketUring: Send chunks and end marker
+  ControlClient->>dhxtool: Deliver each complete record
+```
 
 ## Recovery and backup
 

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-07
+
+### Added
+- Added cancellable `io_uring` `RECV` and `SEND` operations for reservation-list streaming over the Unix control socket.
+- Added incremental reservation streaming through `ControlClient::stream_reservations()` and `stream_reservations_cancellable()`.
+- Added incremental reservation decoding and CLI output to avoid buffering the entire reservation listing.
+- Added Ctrl+C (`SIGINT`) and termination (`SIGTERM`) handling for online reservation listings.
+- Added nonblocking stdout writes so CLI output cancellation remains responsive.
+- Added inactivity timeouts and asynchronous cancellation of pending socket operations.
+- Added safe completion reaping to ensure buffers are not released while the kernel may still access them.
+- Added `Error::Cancelled` to represent interrupted operations.
+- Added tests covering stalled I/O, cancellation, abandoned streams, visitor unwinding, and blocked output.
+
+### Changed
+- Reservation-list responses are now transmitted using `io_uring` on both the daemon and client.
+- Reservation snapshots are still generated under the server state lock, but socket streaming happens after releasing the lock.
+- The CLI now processes and renders reservation records incrementally.
+- Extended startup and preflight capability checks to require `IORING_OP_RECV` and `IORING_OP_SEND`, in addition to the existing required operations.
+- Updated architecture documentation to describe the control-stream transport and cancellation behavior.
+
+### Fixed
+- Ensure interrupted or abandoned reservation streams close the client socket, allowing the daemon to stop pending transmissions.
+- Ensure daemon shutdown and client cancellation interrupt pending socket operations.
+- Prevent outstanding io_uring operations from accessing released buffers.
+- Preserve control-server availability after an interrupted reservation listing.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

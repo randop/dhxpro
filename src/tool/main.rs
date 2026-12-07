@@ -68,6 +68,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Cancelled) => ExitCode::from(130),
         Err(error) => {
             eprintln!("dhxtool: {}", describe_error(&error));
             ExitCode::FAILURE

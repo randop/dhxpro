@@ -38,6 +38,9 @@ pub enum Error {
     #[error("control protocol error: {0}")]
     ControlProtocol(String),
 
+    #[error("operation cancelled")]
+    Cancelled,
+
     #[error("the dhxpro control socket {0:?} is not available; is the service running?")]
     ControlUnavailable(PathBuf),
 

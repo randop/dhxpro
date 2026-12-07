@@ -90,6 +90,8 @@ fn probe_required_operations(ring: &IoUring) -> Result<()> {
     for (name, code) in [
         ("IORING_OP_RECVMSG", opcode::RecvMsg::CODE),
         ("IORING_OP_SENDMSG", opcode::SendMsg::CODE),
+        ("IORING_OP_RECV", opcode::Recv::CODE),
+        ("IORING_OP_SEND", opcode::Send::CODE),
         ("IORING_OP_TIMEOUT", opcode::Timeout::CODE),
         ("IORING_OP_ASYNC_CANCEL", opcode::AsyncCancel::CODE),
     ] {

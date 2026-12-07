@@ -35,5 +35,6 @@ pub mod net;
 pub mod preflight;
 pub mod server;
 pub mod storage;
+mod uring;
 
 pub use error::{Error, Result};
