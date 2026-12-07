@@ -469,7 +469,7 @@ pub struct ParsedRequest {
     pub relay_agent: Option<Vec<u8>>,
     /// Raw wire bytes of option 77 (user class, RFC 3004).
     pub user_class: Option<Vec<u8>>,
-    /// Option 93 client architecture (RFC 4578) when present.
+    /// First supported option 93 architecture, or the first advertised ID if none are supported.
     pub client_architecture: Option<u16>,
     /// Whether the client sent iPXE's proprietary option 175.
     pub ipxe_marker: bool,
@@ -492,11 +492,7 @@ impl ParsedRequest {
     /// Classifies the client for network boot, mirroring the Kea `ipxe`,
     /// `bios` and `uefi-x64` client-classes.
     pub fn firmware_class(&self) -> FirmwareClass {
-        let ipxe_user_class = self
-            .user_class
-            .as_deref()
-            .is_some_and(|data| data.windows(b"iPXE".len()).any(|window| window == b"iPXE"));
-        if self.ipxe_marker || ipxe_user_class {
+        if self.ipxe_marker || self.user_class.as_deref().is_some_and(is_ipxe_user_class) {
             return FirmwareClass::Ipxe;
         }
         match self.client_architecture {
@@ -521,6 +517,24 @@ pub enum FirmwareClass {
     Unsupported(u16),
     /// Not a PXE client: no option 93 and no iPXE marker.
     None,
+}
+
+fn is_ipxe_user_class(mut value: &[u8]) -> bool {
+    if value == b"iPXE" {
+        return true;
+    }
+
+    let mut matched = false;
+    while let Some((&length, rest)) = value.split_first() {
+        let length = usize::from(length);
+        if length == 0 || length > rest.len() {
+            return false;
+        }
+        let (class, remaining) = rest.split_at(length);
+        matched |= class == b"iPXE";
+        value = remaining;
+    }
+    matched
 }
 
 fn read_u16(bytes: &[u8]) -> u16 {
@@ -663,8 +677,20 @@ fn decode_option(code: u8, value: &[u8]) -> Result<DhcpOption> {
         67 => DhcpOption::BootfileName(decode_text(value)),
         77 => DhcpOption::UserClass(value.to_vec()),
         93 => {
-            fixed(2)?;
-            DhcpOption::ClientArchitecture(read_u16(value))
+            if value.is_empty() || !value.len().is_multiple_of(2) {
+                return Err(Error::protocol(format!(
+                    "DHCP option 93 must have a non-empty, even byte length, got {}",
+                    value.len()
+                )));
+            }
+            // Keep wire order among supported IDs and retain an unsupported ID
+            // for classification when none of the advertised IDs are supported.
+            let arch = value
+                .chunks_exact(2)
+                .map(read_u16)
+                .find(|arch| matches!(arch, 0x0000 | 0x0007 | 0x0009))
+                .unwrap_or_else(|| read_u16(value));
+            DhcpOption::ClientArchitecture(arch)
         }
         other => DhcpOption::Unknown {
             code: other,
@@ -1065,6 +1091,52 @@ subnets:
                 .insert(DhcpOption::Unknown { code: 175, data: vec![0xb0, 0x01] });
         });
         assert_eq!(request.firmware_class(), FirmwareClass::Ipxe);
+    }
+
+    #[test]
+    fn user_class_requires_an_exact_ipxe_instance() {
+        for (value, expected) in [
+            (&b"iPXE"[..], FirmwareClass::Ipxe),
+            (b"\x03foo\x04iPXE\x03bar", FirmwareClass::Ipxe),
+            (b"not-iPXE", FirmwareClass::Bios),
+            (b"\x05iPXE!", FirmwareClass::Bios),
+            (b"\x05iPXE", FirmwareClass::Bios),
+            (b"\x04iPXE\x02x", FirmwareClass::Bios),
+        ] {
+            let request = parsed(|m| {
+                m.opts_mut().insert(DhcpOption::ClientArchitecture(0));
+                m.opts_mut().insert(DhcpOption::UserClass(value.to_vec()));
+            });
+            assert_eq!(request.firmware_class(), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn architecture_lists_prefer_the_first_supported_id() {
+        for (value, expected) in [
+            ([0, 2, 0, 9], FirmwareClass::UefiX64),
+            ([0, 7, 0, 0], FirmwareClass::UefiX64),
+            ([0, 0, 0, 7], FirmwareClass::Bios),
+            ([0, 2, 0, 3], FirmwareClass::Unsupported(2)),
+        ] {
+            let request = parsed(|m| {
+                m.opts_mut().insert(DhcpOption::Unknown {
+                    code: 93,
+                    data: value.to_vec(),
+                });
+            });
+            assert_eq!(request.firmware_class(), expected, "{value:?}");
+        }
+
+        for value in [&b""[..], b"\x00\x07\x00"] {
+            let mut message = base(MessageType::Discover);
+            message.opts_mut().insert(DhcpOption::Unknown {
+                code: 93,
+                data: value.to_vec(),
+            });
+            let error = parse_request(&encode(&message)).unwrap_err().to_string();
+            assert!(error.contains("option 93"), "{error}");
+        }
     }
 
     #[test]

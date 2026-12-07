@@ -304,11 +304,11 @@ impl Config {
                         boot.bios.boot_file,
                         boot.bios
                             .next_server
-                            .map_or_else(|| "server".to_string(), |ip| ip.to_string()),
+                            .map_or_else(|| "unspecified".to_string(), |ip| ip.to_string()),
                         boot.uefi_x64.boot_file,
                         boot.uefi_x64
                             .next_server
-                            .map_or_else(|| "server".to_string(), |ip| ip.to_string())
+                            .map_or_else(|| "unspecified".to_string(), |ip| ip.to_string())
                     )
                 })
                 .unwrap_or_default();
@@ -1247,32 +1247,31 @@ mod tests {
 
     #[test]
     fn boot_configuration_is_validated() {
-        let yaml = mutate(
-            &valid_yaml(),
-            "allocation_strategy: incremental",
-            "allocation_strategy: incremental\n    boot:\n      ipxe_script: http://ipxe.example/boot.ipxe\n      bios:\n        next_server: 10.0.0.1\n        boot_file: undionly.kpxe\n      uefi_x64:\n        next_server: 10.0.0.1\n        boot_file: ipxe.efi",
-        );
+        let yaml = valid_yaml().replace("        next_server: 10.0.0.1\n", "");
         let config = Config::parse_str(&yaml).unwrap();
         let boot = config.subnet("lan").unwrap().boot.clone().unwrap();
         assert_eq!(boot.ipxe_script, "http://ipxe.example/boot.ipxe");
         assert_eq!(boot.bios.boot_file, "undionly.kpxe");
-        assert_eq!(boot.bios.next_server, Some(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(boot.bios.next_server, None);
         assert_eq!(boot.uefi_x64.boot_file, "ipxe.efi");
         assert!(config.subnet("guest").unwrap().boot.is_none());
-        assert!(
-            config
-                .details()
-                .contains("boot: ipxe http://ipxe.example/boot.ipxe")
-        );
+        for (config, next_server) in [
+            (config, "unspecified"),
+            (Config::parse_str(&valid_yaml()).unwrap(), "10.0.0.1"),
+        ] {
+            let details = config.details();
+            assert!(
+                details.contains(&format!(
+                    "boot: ipxe http://ipxe.example/boot.ipxe; bios undionly.kpxe via {next_server}; uefi-x64 ipxe.efi via {next_server}"
+                )),
+                "{details}"
+            );
+        }
     }
 
     #[test]
     fn boot_rejects_empty_boot_file() {
-        let yaml = mutate(
-            &valid_yaml(),
-            "allocation_strategy: incremental",
-            "allocation_strategy: incremental\n    boot:\n      ipxe_script: http://ipxe.example/boot.ipxe\n      bios:\n        boot_file: ''\n      uefi_x64:\n        boot_file: ipxe.efi",
-        );
+        let yaml = mutate(&valid_yaml(), "boot_file: undionly.kpxe", "boot_file: ''");
         let error = Config::parse_str(&yaml).unwrap_err().to_string();
         assert!(error.contains("must not be empty"), "{error}");
     }
@@ -1280,11 +1279,7 @@ mod tests {
     #[test]
     fn boot_rejects_oversized_ipxe_script() {
         let script = format!("http://ipxe.example/{}", "a".repeat(250));
-        let yaml = mutate(
-            &valid_yaml(),
-            "allocation_strategy: incremental",
-            &format!("allocation_strategy: incremental\n    boot:\n      ipxe_script: {script}\n      bios:\n        boot_file: undionly.kpxe\n      uefi_x64:\n        boot_file: ipxe.efi"),
-        );
+        let yaml = mutate(&valid_yaml(), "http://ipxe.example/boot.ipxe", &script);
         let error = Config::parse_str(&yaml).unwrap_err().to_string();
         assert!(error.contains("255"), "{error}");
     }
@@ -1293,8 +1288,8 @@ mod tests {
     fn boot_rejects_invalid_next_server() {
         let yaml = mutate(
             &valid_yaml(),
-            "allocation_strategy: incremental",
-            "allocation_strategy: incremental\n    boot:\n      ipxe_script: http://ipxe.example/boot.ipxe\n      bios:\n        next_server: not-an-ip\n        boot_file: undionly.kpxe\n      uefi_x64:\n        boot_file: ipxe.efi",
+            "next_server: 10.0.0.1",
+            "next_server: not-an-ip",
         );
         let error = Config::parse_str(&yaml).unwrap_err().to_string();
         assert!(error.contains("next_server"), "{error}");
