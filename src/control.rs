@@ -6,7 +6,7 @@
 //! daemon; the wire format is a 4-byte big-endian payload length followed by a
 //! postcard-encoded [`Request`] or [`Response`].
 //!
-//! The socket path defaults to `<storage.path>.sock` and can be overridden
+//! The socket path defaults to `/run/dhxpro.sock` and can be overridden
 //! with the top-level `control_socket` configuration key. The socket is
 //! created with mode `0600`: only the service account (normally root) may
 //! administer the server.
@@ -834,11 +834,14 @@ mod tests {
     fn test_server() -> (tempfile::TempDir, PathBuf, Arc<Mutex<DhcpServer>>) {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("state.feox");
-        let yaml = crate::config::example_config().replacen(
-            "/var/lib/dhxpro/state.feox",
-            store.to_str().unwrap(),
-            1,
-        );
+        let socket = dir.path().join("control.sock");
+        let yaml = crate::config::example_config()
+            .replacen(
+                "storage:\n",
+                &format!("control_socket: {:?}\nstorage:\n", socket),
+                1,
+            )
+            .replacen("/var/lib/dhxpro/state.feox", store.to_str().unwrap(), 1);
         let config = Config::parse_str(&yaml).unwrap();
         let socket = config.control_socket_path();
         let coordinator = StateCoordinator::open_memory().unwrap();

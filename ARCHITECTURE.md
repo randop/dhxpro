@@ -116,7 +116,7 @@ about five seconds to receive each complete request. Reservation listings stream
 a snapshot sorted by MAC, with large records split across frames. The state
 lock is released before streaming begins.
 
-The socket defaults to `<storage.path>.sock` and has mode `0600`. The daemon
+The socket defaults to `/run/dhxpro.sock` and has mode `0600`. The daemon
 also checks that each connecting peer has the same effective UID before reading
 its requests. A stale socket left by a crashed process is replaced; a live
 socket or a file that is not a socket is never removed.
@@ -194,9 +194,8 @@ remain open in `plans/project.md`.
 See `config/dhxpro.example.yaml`. The schema defines storage sizing,
 authoritative mode, one or more subnets and optional relay mappings. The
 optional top-level `control_socket` key overrides the local management socket
-path; it must be absolute and defaults to `<storage.path>.sock`. Unix socket
-paths are limited to about 108 bytes, so use a short path when the store path
-is deep.
+path; it must be absolute and defaults to `/run/dhxpro.sock`. Unix socket
+paths are limited to about 108 bytes, so keep any override short.
 
 Each subnet has:
 

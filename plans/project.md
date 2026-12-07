@@ -762,7 +762,7 @@ Let `dhxtool` manage reservations and inspect status on a running `dhxpro` witho
 - Dispatch reservation and status requests to the service's existing `admin` domain logic under the same state lock used by DHCP packet handling.
 - Keep the single-writer coordinator, durable redo journal and exclusive store lock unchanged.
 - Create the socket with mode `0600`; replace only stale sockets and never remove a live socket or a non-socket file.
-- Add an optional absolute `control_socket` configuration key defaulting to `<storage.path>.sock`.
+- Add an optional absolute `control_socket` configuration key defaulting to `/run/dhxpro.sock`.
 - Use the control channel automatically in `dhxtool reservation` and add `dhxtool status`; fall back to exclusive offline store access only when no live socket exists.
 - Extend unit and black-box tests, configuration examples, architecture documentation and deployment notes.
 

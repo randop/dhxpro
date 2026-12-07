@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_LEASE_SECONDS: u32 = 2_592_000; // 30 days
 pub const MIN_LEASE_SECONDS: u32 = 60;
+const DEFAULT_CONTROL_SOCKET_PATH: &str = "/run/dhxpro.sock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocationStrategy {
@@ -156,7 +157,7 @@ pub struct Config {
     pub schema_version: u32,
     pub storage: StorageConfig,
     /// Optional override for the `dhxtool` control socket. When absent the
-    /// socket is `<storage.path>.sock`, beside the store file.
+    /// socket defaults to `/run/dhxpro.sock`.
     pub control_socket: Option<PathBuf>,
     pub authoritative: bool,
     pub subnets: Vec<SubnetConfig>,
@@ -223,16 +224,13 @@ impl Config {
     /// Unix socket used for the local control RPC between `dhxpro` and
     /// `dhxtool`.
     ///
-    /// Defaults to `<storage.path>.sock`, beside the FeOxDB store and its
-    /// `.lock` file, so both binaries derive the same path from the same
+    /// Defaults to `/run/dhxpro.sock`, independently of the FeOxDB store
+    /// location. Both binaries derive the same path from the same
     /// configuration.
     pub fn control_socket_path(&self) -> PathBuf {
-        if let Some(path) = &self.control_socket {
-            return path.clone();
-        }
-        let mut name = self.storage.path.as_os_str().to_os_string();
-        name.push(".sock");
-        PathBuf::from(name)
+        self.control_socket
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET_PATH))
     }
 
     pub fn summary(&self) -> String {
@@ -814,7 +812,7 @@ mod tests {
         assert_eq!(lines.len(), 6, "{details}");
         assert_eq!(lines[0], config.summary());
         assert!(lines[1].starts_with("authoritative: true; storage: /var/lib/dhxpro/state.feox"));
-        assert_eq!(lines[2], "control socket: /var/lib/dhxpro/state.feox.sock");
+        assert_eq!(lines[2], "control socket: /run/dhxpro.sock");
         assert!(lines[3].starts_with("subnet \"lan\": 192.168.1.0/24 on eth0; server 192.168.1.1;"));
         assert!(lines[3].contains("range 192.168.1.100..=192.168.1.200; strategy incremental;"));
         assert!(lines[3].contains("lease 3600s; offer hold 60s; decline hold 3600s;"));
@@ -1096,11 +1094,16 @@ mod tests {
     }
 
     #[test]
-    fn control_socket_defaults_beside_the_store() {
-        let config = Config::parse_str(&valid_yaml()).unwrap();
+    fn control_socket_defaults_to_run_path() {
+        let yaml = mutate(
+            &valid_yaml(),
+            "/var/lib/dhxpro/state.feox",
+            "/tmp/custom/state.feox",
+        );
+        let config = Config::parse_str(&yaml).unwrap();
         assert_eq!(
             config.control_socket_path(),
-            PathBuf::from("/var/lib/dhxpro/state.feox.sock")
+            PathBuf::from(DEFAULT_CONTROL_SOCKET_PATH)
         );
     }
 
@@ -1109,12 +1112,12 @@ mod tests {
         let yaml = mutate(
             &valid_yaml(),
             "storage:",
-            "control_socket: /run/dhxpro.sock\nstorage:",
+            "control_socket: /run/dhxpro-custom.sock\nstorage:",
         );
         let config = Config::parse_str(&yaml).unwrap();
         assert_eq!(
             config.control_socket_path(),
-            PathBuf::from("/run/dhxpro.sock")
+            PathBuf::from("/run/dhxpro-custom.sock")
         );
     }
 

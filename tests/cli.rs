@@ -28,6 +28,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("state.feox");
+        let socket = dir.path().join("control.sock");
         let config = dir.path().join("dhxpro.yaml");
 
         let yaml = dhxpro::config::example_config();
@@ -40,6 +41,11 @@ impl Fixture {
             assert!(yaml.contains(needle), "example config lost {needle:?}");
         }
         let yaml = yaml
+            .replacen(
+                "storage:\n",
+                &format!("control_socket: {:?}\nstorage:\n", socket),
+                1,
+            )
             .replacen("/var/lib/dhxpro/state.feox", &format!("{store:?}"), 1)
             .replacen("file_size_mib: 64", "file_size_mib: 16", 1)
             .replacen("max_memory_mib: 64", "max_memory_mib: 16", 1)

@@ -7,8 +7,8 @@ storage:
   max_memory_mib: 64
   hash_bits: 16
 # Optional local control socket used by `dhxtool` while the service is
-# running. Defaults to <storage.path>.sock. The path must be absolute.
-# control_socket: /run/dhxpro.sock
+# running. Defaults to /run/dhxpro.sock. The path must be absolute.
+# control_socket: /run/dhxpro-admin.sock
 authoritative: true
 subnets:
   - id: lan

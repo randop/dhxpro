@@ -5,12 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1] - 2026-12-05
+## [0.1.1] - 2026-12-07
 
 ### Added
 - Added a service-owned Unix-socket control channel so `dhxtool` can list, add, update, disable, enable and remove reservations while `dhxpro` is running, without a second process opening FeOxDB.
 - Added `dhxtool status` for the running service's PID, storage health and reservation/lease/IP-owner/subnet counts.
-- Added an optional top-level `control_socket` path (default `<storage.path>.sock`) with a protocol handshake, a 1 MiB frame cap and a mode `0600` socket.
+- Added an optional top-level `control_socket` path (default `/run/dhxpro.sock`) with a protocol handshake, a 1 MiB frame cap and a mode `0600` socket.
 - Added `dhxtool`, an administration CLI that owns reservation management (`reservation list|add|update|disable|enable|remove`), `config-check`, `preflight` and `smoke-test`.
 - Added `dhxtool mac <address>` to normalize a MAC address and show its reservation and lease store keys.
 - Added an actionable `dhxtool` error, including the holder's PID when known, when the store is locked by a running service.
