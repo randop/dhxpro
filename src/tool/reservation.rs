@@ -159,7 +159,10 @@ pub fn run(config_path: &Path, command: Command) -> Result<()> {
     let config = Config::load(config_path)?;
     let socket = config.control_socket_path();
 
-    if let Some(client) = ControlClient::connect_if_running(&socket)? {
+    if let Some(mut client) = ControlClient::connect_if_running(&socket)? {
+        if !matches!(action, Action::List) {
+            verify_store(&mut client, &config.storage.path)?;
+        }
         return execute(&mut OnlineBackend { client }, action);
     }
 
@@ -171,6 +174,21 @@ pub fn run(config_path: &Path, command: Command) -> Result<()> {
         now: Clock::system()?.now(),
     };
     execute(&mut backend, action)
+}
+
+fn verify_store(client: &mut ControlClient, configured_path: &Path) -> Result<()> {
+    let configured_path = std::path::absolute(configured_path)?;
+    let status = match client.request(&Request::Status)? {
+        Response::Status(status) => status,
+        other => return Err(unexpected(&other)),
+    };
+    if Path::new(&status.store_path) != configured_path {
+        return Err(Error::control(format!(
+            "daemon store path {:?} does not match the store path selected by --config ({configured_path:?})",
+            status.store_path
+        )));
+    }
+    Ok(())
 }
 
 trait Backend {

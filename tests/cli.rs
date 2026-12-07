@@ -343,6 +343,38 @@ fn reservation_commands_use_the_running_service_control_socket() {
 }
 
 #[test]
+fn reservation_mutation_rejects_a_daemon_serving_a_different_store() {
+    let fx = Fixture::new();
+    let (server, _control) = running_service(&fx);
+    let other_store = fx.store.with_file_name("other.feox");
+    let yaml = std::fs::read_to_string(&fx.config).unwrap();
+    let yaml = yaml.replace(fx.store.to_str().unwrap(), other_store.to_str().unwrap());
+    std::fs::write(&fx.config, yaml).unwrap();
+
+    let stderr = fx.tool_err(&[
+        "reservation",
+        "add",
+        "--mac",
+        "aabbccddee01",
+        "--subnet",
+        "lan",
+        "--ip",
+        "192.168.1.111",
+    ]);
+    assert!(stderr.contains("does not match"), "{stderr}");
+    assert!(stderr.contains(fx.store.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains(other_store.to_str().unwrap()), "{stderr}");
+    assert!(server
+        .lock()
+        .unwrap()
+        .coordinator()
+        .reservations()
+        .unwrap()
+        .is_empty());
+    assert!(!other_store.exists());
+}
+
+#[test]
 fn status_requires_a_running_service_and_stale_sockets_fall_back_offline() {
     let fx = Fixture::new();
     let socket = Config::load(&fx.config).unwrap().control_socket_path();

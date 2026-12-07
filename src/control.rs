@@ -474,11 +474,16 @@ fn status_response(server: &mut DhcpServer) -> Response {
     let config = server.config();
     let coordinator = server.coordinator();
     let result = (|| -> Result<StatusReport> {
+        // Resolve relative paths in the daemon's working directory, not the client's.
+        let store_path = std::path::absolute(&config.storage.path)?;
+        let store_path = store_path
+            .to_str()
+            .ok_or_else(|| Error::control("absolute store path is not valid UTF-8"))?;
         Ok(StatusReport {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol: PROTOCOL_VERSION,
-            store_path: config.storage.path.to_string_lossy().into_owned(),
+            store_path: store_path.to_owned(),
             store_healthy: coordinator.is_healthy(),
             store_health: coordinator.health().message().map(str::to_string),
             reservations: u64::try_from(coordinator.reservations()?.len()).unwrap_or(u64::MAX),
