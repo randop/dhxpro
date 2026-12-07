@@ -234,7 +234,7 @@ before startup.
 Validate without touching the network or store:
 
 ```sh
-dhxtool --config /etc/dhxpro.yaml config-check
+dhxtool config-check
 ```
 
 `dhxtool preflight` additionally probes io_uring, opens and replays the store, checks
@@ -255,8 +255,8 @@ the io_uring loopback exchange. It also takes the exclusive store lock, so run
 it while the server is stopped. It is the recommended post-deployment test:
 
 ```sh
-dhxtool --config /etc/dhxpro.yaml preflight
-dhxtool --config /etc/dhxpro.yaml smoke-test
+dhxtool preflight
+dhxtool smoke-test
 ```
 
 `dhxtool mac <address>` is a pure utility (no configuration or store needed):
@@ -311,18 +311,18 @@ the store directly and takes the exclusive lock. `dhxtool status` shows the
 running service's PID, storage health and state counts.
 
 ```sh
-dhxtool --config /etc/dhxpro.yaml reservation list
-dhxtool --config /etc/dhxpro.yaml reservation add \
+dhxtool reservation list
+dhxtool reservation add \
     --mac aa:bb:cc:dd:ee:ff --subnet lan --ip 192.168.1.50 --hostname printer
-dhxtool --config /etc/dhxpro.yaml reservation update \
+dhxtool reservation update \
     --mac aabbccddeeff --subnet lan --ip 192.168.1.51
-dhxtool --config /etc/dhxpro.yaml reservation disable \
+dhxtool reservation disable \
     --mac aabbccddeeff --subnet lan
-dhxtool --config /etc/dhxpro.yaml reservation enable \
+dhxtool reservation enable \
     --mac aabbccddeeff --subnet lan
-dhxtool --config /etc/dhxpro.yaml reservation remove \
+dhxtool reservation remove \
     --mac aabbccddeeff --subnet lan
-dhxtool --config /etc/dhxpro.yaml status
+dhxtool status
 ```
 
 MAC input accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
@@ -370,7 +370,7 @@ while holding the store lock. This keeps time-to-first-row and peak memory low
 even when the store contains many leases.
 
 ```sh
-dhxtool --config /etc/dhxpro.yaml lease list
+dhxtool lease list
 ```
 
 The columns are MAC, subnet, IP, lease state (`offered`, `active` or
@@ -378,6 +378,33 @@ The columns are MAC, subnet, IP, lease state (`offered`, `active` or
 and last update time. State is shown exactly as stored; the periodic
 maintenance scan removes entries once their offer, lease or quarantine window
 expires.
+
+The change adds bounded lease scans to storage and lease-list streaming to the control protocol. `dhxtool lease list` reads from the running service or directly from the store. Reservation and lease listings use shared incremental rendering and cancellation support.
+
+|Layer / File(s)|Summary|
+|:---|:---|
+|**Bounded lease scans** <br> `src/storage/repo.rs`, `src/storage/coordinator.rs`, `src/storage/mod.rs`|The repository and coordinator expose paged lease scans in store-key order. The existing lease lookup and paged scans share record decoding and validation.|
+|**Lease control stream** <br> `src/control.rs`|The control protocol adds lease-list request and response variants. The daemon serves lease pages, and the client adds buffered, callback-based, and cancellable lease-stream methods.|
+|**Shared listing output** <br> `src/tool/listing.rs`, `src/tool/reservation.rs`, `src/admin.rs`|A shared renderer handles incremental output and cancellation. Reservation listing delegates rendering to it, and the admin listing function is renamed to `list_reservations`.|
+|**Lease CLI and release updates** <br> `src/tool/lease.rs`, `src/tool/main.rs`, `tests/cli.rs`, `ARCHITECTURE.md`, `CHANGELOG.md`, `Cargo.toml`, `plans/project.md`|The CLI adds `lease list` with service and offline store paths. Tests cover its output and both paths. The package version, changelog, architecture documentation, and verification snapshot are updated.|
+
+### Sequence Diagram(s)
+
+```mermaid
+sequenceDiagram
+  participant LeaseCommand as lease::run
+  participant Client as ControlClient
+  participant Server as serve_lease_listing
+  participant Coordinator as StateCoordinator
+  participant Renderer as listing::render
+  LeaseCommand->>Client: Request cancellable lease stream
+  Client->>Server: Send ListLeases
+  Server->>Coordinator: Fetch lease page
+  Coordinator-->>Server: Return lease records
+  Server-->>Client: Send lease chunks and stream end
+  Client-->>LeaseCommand: Deliver lease records
+  LeaseCommand->>Renderer: Render formatted rows
+```
 
 ## Recovery and backup
 
