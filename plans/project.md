@@ -86,7 +86,7 @@ dhxpro builds as a static ARM musl executable, runs on the Luckfox firmware, use
 
 Host verification snapshot (2026-12-07):
 
-- `cargo test`: 199 passed, 0 failed.
+- `cargo test`: 201 passed, 0 failed.
 - `cargo clippy --all-targets -- -D warnings`: clean.
 - DHCPv4 codec is implemented in-tree with no DHCP-crate dependency.
 - `scripts/check-io-uring-abi.sh`: ARMv7 io_uring ABI layout check passed.
@@ -748,7 +748,7 @@ Verify that the exact Luckfox Buildroot kernel permits required io_uring network
 ### RAN-186 — Add a service-owned control channel for online administration
 
 - Status: Done
-- Verification: 199 host tests pass, including control framing, stale/live socket handling, socket permissions, remote validation, health status, reservation management and paged lease streaming, plus black-box tests that run `dhxtool` against an in-process control server. Target-hardware verification is covered by the remaining M1/RAN-185 work.
+- Verification: 201 host tests pass, including control framing, stale/live socket handling, socket permissions, remote validation, health status, reservation management and paged lease streaming, plus black-box tests that run `dhxtool` against an in-process control server. Target-hardware verification is covered by the remaining M1/RAN-185 work.
 - Priority: High
 
 #### Goal

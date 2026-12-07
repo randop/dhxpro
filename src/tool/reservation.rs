@@ -20,6 +20,7 @@ use dhxpro::mac::MacAddr;
 use dhxpro::model::ReservationRecord;
 use dhxpro::storage::{Clock, StateCoordinator, StoreOptions};
 
+use crate::format;
 use crate::listing;
 
 #[derive(Debug, Subcommand)]
@@ -379,7 +380,10 @@ fn execute(
             hostname,
         } => {
             backend.add(mac, &subnet, ip, hostname.as_deref())?;
-            println!("reservation added: {mac} subnet {subnet:?} -> {ip}");
+            println!(
+                "reservation added: {} subnet {subnet:?} -> {ip}",
+                format::mac(mac)
+            );
         }
         Action::Update {
             mac,
@@ -388,19 +392,31 @@ fn execute(
             hostname,
         } => {
             backend.update(mac, &subnet, ip, hostname)?;
-            println!("reservation updated: {mac} subnet {subnet:?} -> {ip}");
+            println!(
+                "reservation updated: {} subnet {subnet:?} -> {ip}",
+                format::mac(mac)
+            );
         }
         Action::Disable { mac, subnet } => {
             backend.disable(mac, &subnet)?;
-            println!("reservation disabled: {mac} subnet {subnet:?}");
+            println!(
+                "reservation disabled: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
         Action::Enable { mac, subnet } => {
             backend.enable(mac, &subnet)?;
-            println!("reservation enabled: {mac} subnet {subnet:?}");
+            println!(
+                "reservation enabled: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
         Action::Remove { mac, subnet } => {
             backend.remove(mac, &subnet)?;
-            println!("reservation removed: {mac} subnet {subnet:?}");
+            println!(
+                "reservation removed: {} subnet {subnet:?}",
+                format::mac(mac)
+            );
         }
     }
     Ok(())
@@ -434,7 +450,7 @@ fn format_listing(records: &[ReservationRecord]) -> String {
 
 fn listing_header() -> String {
     format!(
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
         "MAC", "SUBNET", "IP", "STATE", "HOSTNAME"
     )
 }
@@ -447,8 +463,8 @@ fn format_listing_row(
     let mut row = String::new();
     let _ = write!(
         row,
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
-        record.mac,
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
+        format::mac(record.mac),
         subnet_id,
         entry.ip,
         if entry.enabled { "enabled" } else { "disabled" },
@@ -525,7 +541,7 @@ mod tests {
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "guest",
                 "10.20.0.60",
                 "disabled",
@@ -536,7 +552,7 @@ mod tests {
         assert_eq!(
             lines[2].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "lan",
                 "192.168.1.111",
                 "enabled",
@@ -547,7 +563,7 @@ mod tests {
         assert_eq!(
             lines[3].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee02",
+                "aa:bb:cc:dd:ee:02",
                 "lan",
                 "192.168.1.112",
                 "enabled",

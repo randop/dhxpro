@@ -12,6 +12,8 @@ use dhxpro::net;
 use dhxpro::preflight;
 use dhxpro::storage::StoreOptions;
 
+use crate::format;
+
 /// Parse and validate the configuration, then print a summary. Touches
 /// neither the network nor the store.
 pub fn config_check(config_path: &Path) -> Result<()> {
@@ -112,7 +114,7 @@ fn describe_mac(mac: MacAddr) -> String {
         "no (all-zero, broadcast or multicast address)".to_string()
     };
     [
-        format!("mac: {mac}"),
+        format!("mac: {}", format::mac(mac)),
         format!("reservation key: {}", keys::reservation_key(mac)),
         format!("lease key: {}", keys::lease_key(mac)),
         format!("usable as a DHCP client: {usable}"),
@@ -129,7 +131,7 @@ mod tests {
         let mac = MacAddr::parse("AA-BB-CC-DD-EE-FF").unwrap();
         assert_eq!(
             describe_mac(mac),
-            "mac: aabbccddeeff\n\
+            "mac: aa:bb:cc:dd:ee:ff\n\
              reservation key: dhxpro:reservation:v1:aabbccddeeff\n\
              lease key: dhxpro:lease:v1:aabbccddeeff\n\
              usable as a DHCP client: yes"

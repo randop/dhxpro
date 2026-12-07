@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Lease listings are no longer sorted or collected as a full snapshot. The daemon fetches small pages in store key order, releases the state lock, and sends each page immediately; the offline path uses the same bounded scan. This lowers time-to-first-row and peak memory.
+- `dhxtool` now prints MAC addresses as colon-separated octets (`aa:bb:cc:dd:ee:ff`) in reservation and lease listings, mutation confirmations and the `mac` utility. Storage keys and control frames keep the compact 12-hex form.
 - Reservation and lease listings now share the daemon-side frame streaming and client-side record-stream implementation.
 - Updated architecture documentation for lease inspection and the shared listing transport. The control protocol version remains `1`.
 

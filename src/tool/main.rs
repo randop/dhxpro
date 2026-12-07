@@ -9,6 +9,7 @@
 //! so commands that must open the store take the same exclusive `<store>.lock`
 //! the service holds and only work while `dhxpro` is stopped.
 
+mod format;
 mod lease;
 mod listing;
 mod reservation;

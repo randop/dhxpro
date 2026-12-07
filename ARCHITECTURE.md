@@ -260,8 +260,8 @@ dhxtool smoke-test
 ```
 
 `dhxtool mac <address>` is a pure utility (no configuration or store needed):
-it normalizes a MAC address and prints the reservation and lease keys derived
-from it.
+it prints the address in colon-separated form and the reservation and lease
+keys derived from it.
 
 ```sh
 dhxtool mac AA-BB-CC-DD-EE-FF
@@ -333,13 +333,15 @@ remain stored but do not claim their address and are never allocated.
 
 Reservation and lease listings stream records over Unix sockets using
 io_uring. The client can cancel a stream, and `dhxtool` renders records
-incrementally for online and offline backends.
+incrementally for online and offline backends. MAC columns and command
+confirmations use lowercase colon-separated octets; storage keys and control
+frames keep the compact 12-hex form.
 
 |Layer / File(s)|Summary|
 |:---|:---|
 |**io_uring transport and requirements** <br> `src/uring.rs`, `src/net.rs`, `ARCHITECTURE.md`|Adds cancellable socket I/O with `RECV`, `SEND`, `TIMEOUT` and `ASYNC_CANCEL` support checks. Updates the architecture description of the streams and kernel requirements.|
 |**Control protocol streaming** <br> `src/error.rs`, `src/control.rs`, `tests/cli.rs`|Adds server-side frame sending and callback-based client streams for reservations and leases. Reservation snapshots are sorted; lease pages stream in store key order without sorting. Handles cancellation, frame validation, remote errors and premature closure. Covers both record kinds with cancellation, multi-frame and multi-page tests.|
-|**Incremental listing output** <br> `src/tool/reservation.rs`, `src/tool/lease.rs`, `src/tool/listing.rs`, `src/tool/main.rs`, `Cargo.toml`|Online and offline backends pass records to a shared incremental renderer. The CLI writes and flushes rows as they arrive, prints `no reservations` or `no leases` for an empty listing, and maps cancellation to exit code 130. Lease listing streams bounded pages without sorting. The package version changes to `0.1.3`.|
+|**Incremental listing output** <br> `src/tool/reservation.rs`, `src/tool/lease.rs`, `src/tool/listing.rs`, `src/tool/format.rs`, `src/tool/main.rs`, `Cargo.toml`|Online and offline backends pass records to a shared incremental renderer. The CLI writes and flushes rows as they arrive, prints `no reservations` or `no leases` for an empty listing, and maps cancellation to exit code 130. Lease listing streams bounded pages without sorting. MAC columns and confirmation messages render as lowercase colon-separated octets while keys stay compact. The package version changes to `0.1.3`.|
 
 ### Sequence Diagram(s)
 
@@ -373,11 +375,11 @@ even when the store contains many leases.
 dhxtool lease list
 ```
 
-The columns are MAC, subnet, IP, lease state (`offered`, `active` or
-`declined`), the time at which that entry stops blocking the address, hostname
-and last update time. State is shown exactly as stored; the periodic
-maintenance scan removes entries once their offer, lease or quarantine window
-expires.
+The columns are MAC (lowercase colon-separated octets), subnet, IP, lease
+state (`offered`, `active` or `declined`), the time at which that entry stops
+blocking the address, hostname and last update time. State is shown exactly as
+stored; the periodic maintenance scan removes entries once their offer, lease
+or quarantine window expires.
 
 The change adds bounded lease scans to storage and lease-list streaming to the control protocol. `dhxtool lease list` reads from the running service or directly from the store. Reservation and lease listings use shared incremental rendering and cancellation support.
 
@@ -424,19 +426,20 @@ sequenceDiagram
 
 ## Test status
 
-Host validation currently covers 199 tests: 162 library unit tests (raw DHCP
+Host validation currently covers 201 tests: 162 library unit tests (raw DHCP
 wire validation, the in-tree DHCP codec, DHCP state machine, relay routing,
 allocation, reservations, lease listing and paged streaming, quarantine
 restoration, journal crash boundaries, replay, storage locking, configuration
 validation, control framing, stale/live socket handling, control-server
 reservation management and lease streaming, io_uring loopback/cancellation and
-preflight), 23 unit tests inside the two binaries (argument parsing, the
-service-only contract, reservation and lease listing formats, lock-contention
-messages, status rendering) and 14 black-box tests in `tests/cli.rs` that run
-both executables against a temporary store (reservation lifecycle across
-separate processes, online management through a control server, offline and
-online lease listing, validation failures, lock contention, stale-socket
-fallback, config-check, smoke-test, `status`, `mac`, help and version output).
+preflight), 25 unit tests inside the two binaries (argument parsing, the
+service-only contract, reservation and lease listing formats, MAC formatting,
+lock-contention messages, status rendering) and 14 black-box tests in
+`tests/cli.rs` that run both executables against a temporary store (reservation
+lifecycle across separate processes, online management through a control
+server, offline and online lease listing, validation failures, lock contention,
+stale-socket fallback, config-check, smoke-test, `status`, `mac`, help and
+version output).
 `cargo clippy --all-targets -- -D warnings` is clean.
 
 The `validator/` package adds a pnpm-driven DHCPv4 end-to-end suite that boots

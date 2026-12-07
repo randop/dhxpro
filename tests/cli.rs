@@ -193,7 +193,7 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     ]);
     assert_eq!(
         added.trim(),
-        "reservation added: aabbccddee01 subnet \"lan\" -> 192.168.1.111"
+        "reservation added: aa:bb:cc:dd:ee:01 subnet \"lan\" -> 192.168.1.111"
     );
 
     // A fresh process sees what the previous one committed.
@@ -201,7 +201,13 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     let row: Vec<&str> = listing.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(
         &row[..5],
-        ["aabbccddee01", "lan", "192.168.1.111", "enabled", "printer"]
+        [
+            "aa:bb:cc:dd:ee:01",
+            "lan",
+            "192.168.1.111",
+            "enabled",
+            "printer"
+        ]
     );
 
     let duplicate = fx.tool_err(&[
@@ -231,7 +237,7 @@ fn reservation_lifecycle_persists_across_tool_runs() {
     let row: Vec<&str> = listing.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(
         &row[..5],
-        ["aabbccddee01", "lan", "192.168.1.112", "enabled", "-"]
+        ["aa:bb:cc:dd:ee:01", "lan", "192.168.1.112", "enabled", "-"]
     );
 
     fx.tool_ok(&["reservation", "disable", "--mac", mac, "--subnet", "lan"]);
@@ -335,11 +341,11 @@ fn reservation_commands_use_the_running_service_control_socket() {
     ]);
     assert_eq!(
         added.trim(),
-        "reservation added: aabbccddee01 subnet \"lan\" -> 192.168.1.111"
+        "reservation added: aa:bb:cc:dd:ee:01 subnet \"lan\" -> 192.168.1.111"
     );
 
     let listing = fx.tool_ok(&["reservation", "list"]);
-    assert!(listing.contains("aabbccddee01"), "{listing}");
+    assert!(listing.contains("aa:bb:cc:dd:ee:01"), "{listing}");
     assert!(listing.contains("192.168.1.111"), "{listing}");
     {
         let guard = server.lock().unwrap();
@@ -420,7 +426,7 @@ fn lease_listing_reports_stored_leases_offline_and_online() {
     assert_eq!(
         lines[1].split_whitespace().collect::<Vec<_>>(),
         [
-            "aabbccddee02",
+            "aa:bb:cc:dd:ee:02",
             "lan",
             "192.168.1.120",
             "active",
@@ -526,7 +532,7 @@ fn smoke_test_runs_storage_and_io_uring_probes() {
 #[test]
 fn mac_utility_normalizes_and_shows_store_keys() {
     let stdout = text(&run(DHXTOOL, &["mac", "AABB.CCDD.EEFF"]).stdout);
-    assert!(stdout.contains("mac: aabbccddeeff"), "{stdout}");
+    assert!(stdout.contains("mac: aa:bb:cc:dd:ee:ff"), "{stdout}");
     assert!(
         stdout.contains("reservation key: dhxpro:reservation:v1:aabbccddeeff"),
         "{stdout}"

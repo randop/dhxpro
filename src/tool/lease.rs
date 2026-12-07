@@ -21,6 +21,7 @@ use dhxpro::error::Result;
 use dhxpro::model::{LeaseEntry, LeaseRecord, LeaseState};
 use dhxpro::storage::{StateCoordinator, StoreOptions};
 
+use crate::format;
 use crate::listing;
 
 #[derive(Debug, Subcommand)]
@@ -90,7 +91,7 @@ fn format_listing(records: &[LeaseRecord]) -> String {
 
 fn listing_header() -> String {
     format!(
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<12}  {:<24}  UPDATED",
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<12}  {:<24}  UPDATED",
         "MAC", "SUBNET", "IP", "STATE", "EXPIRES", "HOSTNAME"
     )
 }
@@ -109,8 +110,8 @@ fn format_listing_row(record: &LeaseRecord, subnet_id: &str, entry: &LeaseEntry)
     let mut row = String::new();
     let _ = write!(
         row,
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<12}  {:<24}  {}",
-        record.mac,
+        "{:<17}  {:<16}  {:<15}  {:<8}  {:<12}  {:<24}  {}",
+        format::mac(record.mac),
         subnet_id,
         entry.ip,
         lease_state_name(entry.state),
@@ -218,8 +219,8 @@ mod tests {
         ];
         let listing = format_listing(&records);
         let lines: Vec<&str> = listing.lines().collect();
-        assert!(lines[1].starts_with("aabbccddee02"), "{listing}");
-        assert!(lines[2].starts_with("aabbccddee01"), "{listing}");
+        assert!(lines[1].starts_with("aa:bb:cc:dd:ee:02"), "{listing}");
+        assert!(lines[2].starts_with("aa:bb:cc:dd:ee:01"), "{listing}");
     }
 
     #[test]
@@ -261,7 +262,7 @@ mod tests {
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "guest",
                 "10.20.0.60",
                 "offered",
@@ -273,7 +274,7 @@ mod tests {
         assert_eq!(
             lines[2].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee01",
+                "aa:bb:cc:dd:ee:01",
                 "lan",
                 "192.168.1.111",
                 "active",
@@ -285,7 +286,7 @@ mod tests {
         assert_eq!(
             lines[3].split_whitespace().collect::<Vec<_>>(),
             [
-                "aabbccddee02",
+                "aa:bb:cc:dd:ee:02",
                 "lan",
                 "192.168.1.112",
                 "declined",
