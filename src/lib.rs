@@ -26,7 +26,7 @@ pub mod admin;
 pub mod alloc;
 pub mod config;
 pub mod control;
-mod control_uring;
+mod uring;
 pub mod dhcp;
 pub mod error;
 pub mod keys;

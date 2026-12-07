@@ -45,7 +45,7 @@ The project builds two static executables from one crate:
   `dhxtool`. It uses length-prefixed postcard frames, applies mutations under
   the same server state lock the io_uring loop uses, and streams reservation
   snapshots after releasing that lock.
-- `src/control_uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations
+- `src/uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations
   used by the reservation-list control stream.
 - `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
   error reporting), `reservation.rs` and `utility.rs`.

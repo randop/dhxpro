@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::admin;
-use crate::control_uring::{ControlSocketUring, Inactivity};
+use crate::uring::{ControlSocketUring, Inactivity};
 use crate::error::{Error, Result};
 use crate::mac::MacAddr;
 use crate::model::ReservationRecord;
