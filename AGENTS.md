@@ -11,14 +11,15 @@
 
 ## Commits
 
-Only commit when asked. Inspect `git status` and `git diff` first; one logical
-change per commit, and recommend splitting unrelated changes.
+Only commit when asked. Inspect `git status`, `git diff`, and `git diff --cached`
+first to review unstaged and staged changes and avoid including unrelated changes;
+one logical change per commit, and recommend splitting unrelated changes.
 
-- Conventional Commits 1.0.0: `<type>[scope][!]: <description>`.
+- Conventional Commits 1.0.0: `<type>[(<scope>)][!]: <description>`.
 - Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore,
   revert. Use `fix` for security fixes.
 - Description: imperative, lowercase, no final period. Scopes seen in history:
-  `ui`, `config`, `aws`, `docker`.
+  `lease`, `control`, `dhxtool`.
 - Add a body only when it helps (what and why, wrapped near 72 columns). Mark
   breaking changes with `!` and/or a `BREAKING CHANGE:` footer.
 - Final line, after one blank line:
