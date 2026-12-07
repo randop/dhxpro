@@ -8,7 +8,9 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
+use std::os::fd::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Subcommand;
 
@@ -153,6 +155,26 @@ impl Action {
     }
 }
 
+static LIST_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cancel_listing(_: libc::c_int) {
+    LIST_CANCELLED.store(true, Ordering::Relaxed);
+}
+
+fn install_listing_signal_handlers() -> Result<()> {
+    // This CLI executes one command and exits. Only the online listing needs
+    // to handle these signals and unwind the active stream before exiting.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = cancel_listing as *const () as usize;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
 /// Execute a reservation operation against the running service when its
 /// control socket is live, and against the store directly otherwise.
 pub fn run(config_path: &Path, command: Command) -> Result<()> {
@@ -161,10 +183,14 @@ pub fn run(config_path: &Path, command: Command) -> Result<()> {
     let socket = config.control_socket_path();
 
     if let Some(mut client) = ControlClient::connect_if_running(&socket)? {
-        if !matches!(action, Action::List) {
+        let cancelled = if matches!(action, Action::List) {
+            install_listing_signal_handlers()?;
+            Some(&LIST_CANCELLED)
+        } else {
             verify_store(&mut client, &config.storage.path)?;
-        }
-        return execute(&mut OnlineBackend { client }, action);
+            None
+        };
+        return execute(&mut OnlineBackend { client }, action, cancelled);
     }
 
     let options = StoreOptions::from_config(&config.storage);
@@ -174,7 +200,7 @@ pub fn run(config_path: &Path, command: Command) -> Result<()> {
         coordinator,
         now: Clock::system()?.now(),
     };
-    execute(&mut backend, action)
+    execute(&mut backend, action, None)
 }
 
 fn verify_store(client: &mut ControlClient, configured_path: &Path) -> Result<()> {
@@ -228,7 +254,8 @@ impl OnlineBackend {
 
 impl Backend for OnlineBackend {
     fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()> {
-        self.client.stream_reservations(|record| visit(record))
+        self.client
+            .stream_reservations_cancellable(&LIST_CANCELLED, visit)
     }
 
     fn add(
@@ -352,12 +379,31 @@ fn unexpected(response: &Response) -> Error {
     Error::control_protocol(format!("unexpected reservation response: {response:?}"))
 }
 
-fn execute(backend: &mut dyn Backend, action: Action) -> Result<()> {
+fn execute(
+    backend: &mut dyn Backend,
+    action: Action,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
     match action {
         Action::List => {
             let mut output = ReservationListOutput::default();
-            backend.list(&mut |record| output.push(&record))?;
-            output.finish()?;
+            let mut stdout = io::stdout().lock();
+            let nonblocking = cancelled
+                .map(|_| NonblockingOutput::new(libc::STDOUT_FILENO))
+                .transpose()?;
+            let mut write_line = |line: &str| {
+                if let (Some(output), Some(cancelled)) = (&nonblocking, cancelled) {
+                    output.write_all(format!("{line}\n").as_bytes(), cancelled)
+                } else {
+                    writeln!(stdout, "{line}")?;
+                    stdout.flush()?;
+                    Ok(())
+                }
+            };
+            backend.list(&mut |record| output.push(&record, &mut write_line))?;
+            if !output.row_written {
+                write_line("no reservations")?;
+            }
         }
         Action::Add {
             mac,
@@ -393,33 +439,89 @@ fn execute(backend: &mut dyn Backend, action: Action) -> Result<()> {
     Ok(())
 }
 
+struct NonblockingOutput {
+    fd: RawFd,
+    flags: libc::c_int,
+}
+
+impl NonblockingOutput {
+    fn new(fd: RawFd) -> io::Result<Self> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, flags })
+    }
+
+    fn write_all(&self, mut bytes: &[u8], cancelled: &AtomicBool) -> Result<()> {
+        while !bytes.is_empty() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let written = unsafe { libc::write(self.fd, bytes.as_ptr().cast(), bytes.len()) };
+            if written > 0 {
+                bytes = &bytes[written as usize..];
+            } else if written == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+            } else {
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => {}
+                    io::ErrorKind::WouldBlock => {
+                        let mut fd = libc::pollfd {
+                            fd: self.fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        // Bound the wait even if a signal lands just before poll.
+                        if unsafe { libc::poll(&mut fd, 1, 100) } == -1 {
+                            let error = io::Error::last_os_error();
+                            if error.kind() != io::ErrorKind::Interrupted {
+                                return Err(error.into());
+                            }
+                        }
+                    }
+                    _ => return Err(error.into()),
+                }
+            }
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NonblockingOutput {
+    fn drop(&mut self) {
+        while unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.flags) } == -1 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 /// Incremental renderer for `reservation list`. Rows are flushed as records
 /// arrive so Ctrl+C can stop a large listing without first buffering all rows.
 #[derive(Default)]
 struct ReservationListOutput {
-    header_written: bool,
     row_written: bool,
 }
 
 impl ReservationListOutput {
-    fn push(&mut self, record: &ReservationRecord) -> Result<()> {
-        let stdout = io::stdout();
-        let mut stdout = stdout.lock();
+    fn push(
+        &mut self,
+        record: &ReservationRecord,
+        write_line: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         for (subnet_id, entry) in &record.entries_by_subnet {
-            if !self.header_written {
-                writeln!(stdout, "{}", listing_header())?;
-                self.header_written = true;
+            if !self.row_written {
+                write_line(&listing_header())?;
             }
-            writeln!(stdout, "{}", format_listing_row(record, subnet_id, entry))?;
+            write_line(&format_listing_row(record, subnet_id, entry))?;
             self.row_written = true;
-        }
-        stdout.flush()?;
-        Ok(())
-    }
-
-    fn finish(self) -> Result<()> {
-        if !self.row_written {
-            writeln!(io::stdout().lock(), "no reservations")?;
         }
         Ok(())
     }
@@ -477,6 +579,36 @@ mod tests {
     use dhxpro::model::ReservationEntry;
 
     use super::*;
+
+    #[test]
+    fn blocked_listing_output_observes_cancellation() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (_reader, writer) = UnixStream::pair().unwrap();
+        let output = NonblockingOutput::new(writer.as_raw_fd()).unwrap();
+        let block = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::write(writer.as_raw_fd(), block.as_ptr().cast(), block.len()) };
+            if n == -1 {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+            assert!(n > 0);
+        }
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            assert!(matches!(
+                output.write_all(b"row\n", &cancelled),
+                Err(Error::Cancelled)
+            ));
+        });
+    }
 
     fn entry(subnet: &str, ip: [u8; 4], enabled: bool, hostname: Option<&str>) -> ReservationEntry {
         ReservationEntry {

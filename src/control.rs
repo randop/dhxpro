@@ -20,14 +20,14 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::mem::{size_of, zeroed, MaybeUninit};
+use std::mem::{size_of, MaybeUninit};
 use std::net::{Ipv4Addr, Shutdown};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::admin;
-use crate::control_uring::ControlSocketUring;
+use crate::control_uring::{ControlSocketUring, Inactivity};
 use crate::error::{Error, Result};
 use crate::mac::MacAddr;
 use crate::model::ReservationRecord;
@@ -67,72 +67,6 @@ const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Admin mutations flush the journal, which can be slow on embedded flash.
 /// The timeout is a liveness bound, not a performance expectation.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Set by dhxtool's SIGINT/SIGTERM handler while a reservation stream is active.
-static CLIENT_STREAM_CANCELLED: AtomicBool = AtomicBool::new(false);
-static CLIENT_STREAM_SIGNAL_LOCK: Mutex<()> = Mutex::new(());
-
-extern "C" fn on_client_stream_signal(_signal: libc::c_int) {
-    CLIENT_STREAM_CANCELLED.store(true, Ordering::SeqCst);
-}
-
-/// Temporarily install interrupt handlers for the online reservation stream.
-/// Restoring the previous handlers keeps the library API safe for callers
-/// that embed `ControlClient` in a longer-lived process.
-struct ClientStreamSignalGuard {
-    _lock: MutexGuard<'static, ()>,
-    previous_int: libc::sigaction,
-    previous_term: libc::sigaction,
-}
-
-impl ClientStreamSignalGuard {
-    fn install() -> Result<Self> {
-        // Signal dispositions are process-wide. Serialize active streams so
-        // concurrent library callers cannot restore each other's handlers.
-        let lock = CLIENT_STREAM_SIGNAL_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        CLIENT_STREAM_CANCELLED.store(false, Ordering::SeqCst);
-        unsafe {
-            let mut action: libc::sigaction = zeroed();
-            action.sa_sigaction = on_client_stream_signal as *const () as usize;
-            action.sa_flags = 0;
-            libc::sigemptyset(&mut action.sa_mask);
-
-            let mut previous_int: libc::sigaction = zeroed();
-            if libc::sigaction(libc::SIGINT, &action, &mut previous_int) != 0 {
-                return Err(Error::control(format!(
-                    "failed to install reservation stream SIGINT handler: {}",
-                    io::Error::last_os_error()
-                )));
-            }
-
-            let mut previous_term: libc::sigaction = zeroed();
-            if libc::sigaction(libc::SIGTERM, &action, &mut previous_term) != 0 {
-                let error = io::Error::last_os_error();
-                let _ = libc::sigaction(libc::SIGINT, &previous_int, std::ptr::null_mut());
-                return Err(Error::control(format!(
-                    "failed to install reservation stream SIGTERM handler: {error}"
-                )));
-            }
-
-            Ok(Self {
-                _lock: lock,
-                previous_int,
-                previous_term,
-            })
-        }
-    }
-}
-
-impl Drop for ClientStreamSignalGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = libc::sigaction(libc::SIGINT, &self.previous_int, std::ptr::null_mut());
-            let _ = libc::sigaction(libc::SIGTERM, &self.previous_term, std::ptr::null_mut());
-        }
-    }
-}
 
 /// One management operation. Payload values are already validated by
 /// `dhxtool` where possible and revalidated by the daemon's domain layer.
@@ -501,13 +435,23 @@ fn serve_reservations(
                 end_of_record: chunks.peek().is_none(),
                 bytes: bytes.to_vec(),
             };
-            if !write_frame_uring(&mut transport, &response, shutdown)? {
+            if !write_frame_uring(
+                &mut transport,
+                &response,
+                shutdown,
+                CONNECTION_WRITE_TIMEOUT,
+            )? {
                 // A closed client or daemon shutdown cancels the transfer.
                 return Ok(false);
             }
         }
     }
-    write_frame_uring(&mut transport, &Response::ReservationsEnd, shutdown)
+    write_frame_uring(
+        &mut transport,
+        &Response::ReservationsEnd,
+        shutdown,
+        CONNECTION_WRITE_TIMEOUT,
+    )
 }
 
 fn handle_request(server: &Mutex<DhcpServer>, request: Request) -> Response {
@@ -622,6 +566,21 @@ fn admin_response(server: &mut DhcpServer, request: Request) -> Response {
 pub struct ControlClient {
     stream: UnixStream,
     server_version: String,
+}
+
+// An unfinished stream leaves the connection out of sync, even if the
+// visitor exits by unwinding. Shutdown notifies the peer immediately.
+struct ReservationSession<'a> {
+    stream: &'a UnixStream,
+    complete: bool,
+}
+
+impl Drop for ReservationSession<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 impl ControlClient {
@@ -758,61 +717,71 @@ impl ControlClient {
     /// Returning an error closes the socket, which tells dhxpro to stop sending.
     pub fn stream_reservations(
         &mut self,
+        on_record: impl FnMut(ReservationRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_reservations_cancellable(&AtomicBool::new(false), on_record)
+    }
+
+    /// Like [Self::stream_reservations], with a flag the caller can set to
+    /// interrupt socket I/O. The callback can also check the flag if it blocks.
+    /// This method does not install process signal handlers.
+    pub fn stream_reservations_cancellable(
+        &mut self,
+        cancelled: &AtomicBool,
         mut on_record: impl FnMut(ReservationRecord) -> Result<()>,
     ) -> Result<()> {
-        let _signal_guard = ClientStreamSignalGuard::install()?;
-        let result = (|| {
-            let mut transport = ControlSocketUring::new(self.stream.as_raw_fd())?;
-            if !write_frame_uring(
-                &mut transport,
-                &Request::ListReservations,
-                &CLIENT_STREAM_CANCELLED,
-            )? {
-                if CLIENT_STREAM_CANCELLED.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                return Err(Error::control_protocol(
-                    "control connection closed while requesting reservation streaming",
-                ));
-            }
-            let mut pending = Vec::new();
-            loop {
-                let response = read_frame_uring(&mut transport, &CLIENT_STREAM_CANCELLED)?
-                    .ok_or_else(|| {
-                        Error::control_protocol(
-                            "dhxpro closed the control connection during reservation streaming",
-                        )
-                    })?;
-                match response {
-                    Response::ReservationChunk {
-                        end_of_record,
-                        bytes,
-                    } if !bytes.is_empty() => {
-                        pending.extend_from_slice(&bytes);
-                        if end_of_record {
-                            let record = decode_frame(&pending)?;
-                            pending.clear();
-                            on_record(record)?;
-                        }
-                    }
-                    Response::ReservationsEnd if pending.is_empty() => return Ok(()),
-                    Response::Error { message } => return Err(Error::Remote(message)),
-                    _ => {
-                        return Err(Error::control_protocol(
-                            "invalid reservation stream response",
-                        ))
-                    }
-                }
-            }
-        })();
-
-        if result.is_err() {
-            // This is the cancellation signal seen by dhxpro: closing the
-            // client endpoint makes its pending SEND complete with EPIPE or
-            // ECONNRESET, so it stops producing reservation frames.
-            let _ = self.stream.shutdown(Shutdown::Both);
+        let mut session = ReservationSession {
+            stream: &self.stream,
+            complete: false,
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
         }
-        result
+        let mut transport = ControlSocketUring::new(session.stream.as_raw_fd())?;
+        if !write_frame_uring(
+            &mut transport,
+            &Request::ListReservations,
+            cancelled,
+            CLIENT_IO_TIMEOUT,
+        )? {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            return Err(Error::control_protocol(
+                "control connection closed while requesting reservation streaming",
+            ));
+        }
+        let mut pending = Vec::new();
+        loop {
+            let response = read_frame_uring(&mut transport, cancelled)?.ok_or_else(|| {
+                Error::control_protocol(
+                    "dhxpro closed the control connection during reservation streaming",
+                )
+            })?;
+            match response {
+                Response::ReservationChunk {
+                    end_of_record,
+                    bytes,
+                } if !bytes.is_empty() => {
+                    pending.extend_from_slice(&bytes);
+                    if end_of_record {
+                        let record = decode_frame(&pending)?;
+                        pending.clear();
+                        on_record(record)?;
+                    }
+                }
+                Response::ReservationsEnd if pending.is_empty() => {
+                    session.complete = true;
+                    return Ok(());
+                }
+                Response::Error { message } => return Err(Error::Remote(message)),
+                _ => {
+                    return Err(Error::control_protocol(
+                        "invalid reservation stream response",
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -843,30 +812,30 @@ fn write_frame_uring<T: Serialize>(
     writer: &mut ControlSocketUring,
     value: &T,
     shutdown: &AtomicBool,
+    limit: Duration,
 ) -> Result<bool> {
-    writer.send_all(&encode_frame(value)?, shutdown)
+    writer.send_all(encode_frame(value)?, shutdown, limit)
 }
 
 fn read_frame_uring<T: DeserializeOwned>(
     reader: &mut ControlSocketUring,
     cancelled: &AtomicBool,
 ) -> Result<Option<T>> {
-    let mut length_bytes = [0u8; 4];
-    if !reader.recv_exact(&mut length_bytes, cancelled)? {
+    let mut inactivity = Inactivity::new(CLIENT_IO_TIMEOUT);
+    let Some(length_bytes) = reader.recv_exact(4, cancelled, &mut inactivity)? else {
         return Ok(None);
-    }
-    let length = u32::from_be_bytes(length_bytes) as usize;
+    };
+    let length = u32::from_be_bytes(length_bytes.try_into().unwrap()) as usize;
     if length == 0 || length > MAX_FRAME_LEN {
         return Err(Error::control_protocol(format!(
             "control frame length {length} is outside 1..={MAX_FRAME_LEN}"
         )));
     }
-    let mut payload = vec![0u8; length];
-    if !reader.recv_exact(&mut payload, cancelled)? {
-        return Err(Error::control_protocol(
-            "control connection closed in the middle of a frame",
-        ));
-    }
+    let payload = reader
+        .recv_exact(length, cancelled, &mut inactivity)?
+        .ok_or_else(|| {
+            Error::control_protocol("control connection closed in the middle of a frame")
+        })?;
     decode_frame(&payload).map(Some)
 }
 
@@ -1129,38 +1098,69 @@ mod tests {
 
     #[test]
     fn cancelling_a_reservation_stream_closes_the_socket_and_keeps_server_available() {
+        assert_abandoned_listing_closes_socket(false);
+    }
+
+    #[test]
+    fn unwinding_a_reservation_visitor_closes_the_socket() {
+        assert_abandoned_listing_closes_socket(true);
+    }
+
+    fn assert_abandoned_listing_closes_socket(panic_in_visitor: bool) {
         let (_dir, socket, server) = test_server();
-        let _control = ControlServer::start(Arc::clone(&server)).unwrap();
-        let mut client = ControlClient::connect(&socket).unwrap();
-        for suffix in 1..=3 {
-            let mac = MacAddr::parse(&format!("aabbccddee{suffix:02x}")).unwrap();
-            assert_eq!(
-                call(
-                    &mut client,
-                    Request::AddReservation {
-                        mac,
-                        subnet: "lan".to_string(),
-                        ip: Ipv4Addr::new(192, 168, 1, 110 + suffix),
-                        hostname: Some(format!("printer-{suffix}")),
-                    }
-                ),
-                Response::Ok
-            );
-        }
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let hello = read_frame::<_, Request>(&mut peer).unwrap().unwrap();
+                assert!(matches!(hello, Request::Hello { .. }));
+                write_frame(&mut peer, &handle_request(&server, hello)).unwrap();
+                assert_eq!(
+                    read_frame(&mut peer).unwrap(),
+                    Some(Request::ListReservations)
+                );
+                write_frame(
+                    &mut peer,
+                    &Response::ReservationChunk {
+                        end_of_record: true,
+                        bytes: postcard::to_allocvec(&ReservationRecord::default()).unwrap(),
+                    },
+                )
+                .unwrap();
 
-        let error = client
-            .stream_reservations(|_record| Err(Error::Cancelled))
-            .unwrap_err();
-        assert!(matches!(error, Error::Cancelled), "{error}");
-        drop(client);
+                let eof = peer.read(&mut [0]);
+                let saw_eof = matches!(eof, Ok(0));
+                eof_tx.send(saw_eof).unwrap();
+                assert!(saw_eof, "expected EOF, got {eof:?}");
+                let (next, _) = listener.accept().unwrap();
+                serve_connection(next, &server, &AtomicBool::new(false)).unwrap();
+            });
 
-        // Closing an interrupted stream must release the sequential control
-        // worker so another client can use the service normally.
-        let mut next = ControlClient::connect(&socket).unwrap();
-        assert!(matches!(
-            next.request(&Request::Status).unwrap(),
-            Response::Status(_)
-        ));
+            let mut client = ControlClient::connect(&socket).unwrap();
+            if panic_in_visitor {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    client
+                        .stream_reservations(|_| panic!("visitor unwound"))
+                        .unwrap();
+                }));
+                assert!(result.is_err());
+            } else {
+                let error = client
+                    .stream_reservations(|_| Err(Error::Cancelled))
+                    .unwrap_err();
+                assert!(matches!(error, Error::Cancelled), "{error}");
+            }
+            assert!(eof_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+
+            let mut next = ControlClient::connect(&socket).unwrap();
+            assert!(matches!(
+                next.request(&Request::Status).unwrap(),
+                Response::Status(_)
+            ));
+            drop(client);
+        });
     }
 
     #[test]
