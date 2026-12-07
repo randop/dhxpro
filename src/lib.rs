@@ -13,10 +13,19 @@
 //!   `io_uring` exclusively (`RECVMSG`/`SENDMSG`).
 //! * [`server`] implements the DHCPv4 state machine on top of the allocator
 //!   and storage layer.
+//! * [`admin`] holds the reservation management logic.
+//! * [`control`] is the local Unix-socket RPC that lets `dhxtool` manage a
+//!   running service without opening the store from a second process.
+//!
+//! Two executables are built on top of this library: `dhxpro`, the DHCP
+//! service (no commands, it only serves), and `dhxtool`, the administration
+//! CLI for reservations, runtime status, configuration checks, readiness
+//! probes and smoke tests.
 
 pub mod admin;
 pub mod alloc;
 pub mod config;
+pub mod control;
 pub mod dhcp;
 pub mod error;
 pub mod keys;

@@ -1,8 +1,10 @@
-//! Offline MAC reservation administration.
+//! MAC reservation administration.
 //!
-//! All mutations use the same durable redo journal as the DHCP server. The
-//! CLI acquires the exclusive store lock, so it can only run while the server
-//! is stopped (or against a separate store).
+//! This is the domain logic behind `dhxtool reservation`. The running `dhxpro`
+//! service calls it through its control channel; `dhxtool` calls it directly
+//! when the service is stopped. All mutations use the same durable redo journal
+//! as the DHCP server. The offline path acquires the exclusive store lock, so
+//! it only runs while no service owns the store.
 
 use std::net::Ipv4Addr;
 
@@ -84,13 +86,9 @@ pub fn update(
     let mut record = coordinator
         .reservation(mac)?
         .ok_or_else(|| Error::Other(format!("{mac} has no reservation record")))?;
-    let existing = record
-        .entries_by_subnet
-        .get(subnet_id)
-        .cloned()
-        .ok_or_else(|| {
-            Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
-        })?;
+    let existing = record.entries_by_subnet.remove(subnet_id).ok_or_else(|| {
+        Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
+    })?;
 
     if existing.ip != ip {
         ensure_available(coordinator, subnet, mac, ip, now)?;
@@ -130,12 +128,13 @@ pub fn update(
         created_at: existing.created_at,
         updated_at: now,
     };
+    let enabled = entry.enabled;
     record
         .entries_by_subnet
-        .insert(subnet_id.to_string(), entry.clone());
+        .insert(subnet_id.to_string(), entry);
 
     let generation = current_owner_generation(coordinator, ip, mac)?.saturating_add(1);
-    if entry.enabled {
+    if enabled {
         ops.push(JournalOp::put(
             keys::ip_owner_key(ip),
             encode_record(&reservation_owner(mac, subnet_id, ip, generation, now))?,
@@ -162,13 +161,9 @@ pub fn enable(
     let mut record = coordinator
         .reservation(mac)?
         .ok_or_else(|| Error::Other(format!("{mac} has no reservation record")))?;
-    let existing = record
-        .entries_by_subnet
-        .get(subnet_id)
-        .cloned()
-        .ok_or_else(|| {
-            Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
-        })?;
+    let existing = record.entries_by_subnet.remove(subnet_id).ok_or_else(|| {
+        Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
+    })?;
     if existing.enabled {
         return Err(Error::Other(format!(
             "reservation for {mac} in subnet {subnet_id:?} is already enabled"
@@ -210,23 +205,20 @@ pub fn disable(
     let mut record = coordinator
         .reservation(mac)?
         .ok_or_else(|| Error::Other(format!("{mac} has no reservation record")))?;
-    let existing = record
-        .entries_by_subnet
-        .get(subnet_id)
-        .cloned()
-        .ok_or_else(|| {
-            Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
-        })?;
+    let existing = record.entries_by_subnet.remove(subnet_id).ok_or_else(|| {
+        Error::Other(format!("{mac} has no reservation for subnet {subnet_id:?}"))
+    })?;
     if !existing.enabled {
         return Err(Error::Other(format!(
             "reservation for {mac} in subnet {subnet_id:?} is already disabled"
         )));
     }
 
+    let ip = existing.ip;
     let entry = ReservationEntry {
         enabled: false,
         updated_at: now,
-        ..existing.clone()
+        ..existing
     };
     record
         .entries_by_subnet
@@ -236,10 +228,10 @@ pub fn disable(
         keys::reservation_key(mac),
         encode_record(&record)?,
     )];
-    if let Some(owner) = coordinator.owner(existing.ip)? {
+    if let Some(owner) = coordinator.owner(ip)? {
         if owner.mac == mac && owner.subnet_id == subnet_id && owner.role == OwnerRole::Reservation
         {
-            ops.push(JournalOp::delete(keys::ip_owner_key(existing.ip)));
+            ops.push(JournalOp::delete(keys::ip_owner_key(ip)));
         }
     }
     coordinator.apply(ops, now)?;

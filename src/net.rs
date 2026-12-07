@@ -15,6 +15,7 @@ use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use io_uring::types::{Fd, Timespec};
 use io_uring::{opcode, IoUring, Probe};
@@ -55,6 +56,15 @@ pub fn install_signal_handlers() -> Result<()> {
 
 pub fn shutdown_requested() -> bool {
     SHUTDOWN.load(Ordering::Relaxed)
+}
+
+/// Serialize DHCP state access with the control-channel thread. A poisoned
+/// lock means a previous holder panicked, so continuing to serve from the
+/// state would be unsafe.
+fn lock_server(server: &Mutex<DhcpServer>) -> Result<MutexGuard<'_, DhcpServer>> {
+    server
+        .lock()
+        .map_err(|_| Error::state("server state lock is poisoned"))
 }
 
 /// Map io_uring setup/submit errors to an actionable startup diagnostic.
@@ -235,7 +245,10 @@ impl ReceiveBuffers {
 /// One send operation whose buffers must outlive the submission. The buffer
 /// fields are not read after construction; they own the memory referenced by
 /// the msghdr until the completion arrives.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields only own memory referenced by C pointers in msghdr; never read in Rust"
+)]
 struct SendOp {
     payload: Box<[u8]>,
     name: Box<libc::sockaddr_in>,
@@ -362,13 +375,17 @@ impl UdpDhcpSocket {
 
     /// Completion-driven event loop. All receives, sends, timers and
     /// cancellations are io_uring operations.
-    pub fn run(&mut self, server: &mut DhcpServer) -> Result<()> {
+    ///
+    /// The server state is shared with the control-channel thread, so it is
+    /// locked only while completions are processed. The loop never holds the
+    /// lock while waiting in the ring, which keeps `dhxtool` responsive.
+    pub fn run(&mut self, server: &Mutex<DhcpServer>) -> Result<()> {
         let result = self.run_loop(server);
         self.cancel_and_drain();
         result
     }
 
-    fn run_loop(&mut self, server: &mut DhcpServer) -> Result<()> {
+    fn run_loop(&mut self, server: &Mutex<DhcpServer>) -> Result<()> {
         eprintln!(
             "dhxpro: serving DHCP on UDP port {} via io_uring",
             self.local_port()?
@@ -405,11 +422,13 @@ impl UdpDhcpSocket {
                 match user_data {
                     USER_DATA_RECV => {
                         self.recv_armed = false;
-                        self.handle_receive(result, server)?;
+                        let mut server = lock_server(server)?;
+                        self.handle_receive(result, &mut server)?;
                     }
                     USER_DATA_TIMER => {
                         self.timer_armed = false;
                         if result == -libc::ETIME || result == 0 {
+                            let mut server = lock_server(server)?;
                             if let Err(error) = server.tick() {
                                 eprintln!("dhxpro: periodic maintenance failed: {error}");
                             }
@@ -664,7 +683,7 @@ fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAdd
 
 /// Probe io_uring UDP receive/send plus `IP_PKTINFO` on the running kernel.
 ///
-/// This is used by `smoke-test` on the target. It performs one loopback
+/// This is used by `dhxtool smoke-test` on the target. It performs one loopback
 /// exchange entirely through io_uring.
 pub fn io_uring_smoke_test() -> Result<()> {
     let mut ring = IoUring::new(8)

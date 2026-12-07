@@ -29,8 +29,22 @@ pub enum Error {
     #[error("storage is unhealthy; refusing new state mutations: {0}")]
     StorageUnhealthy(String),
 
-    #[error("another dhxpro process holds the store lock {0}")]
+    #[error("another dhxpro or dhxtool process holds the store lock {0}")]
     StoreLocked(PathBuf),
+
+    #[error("control channel error: {0}")]
+    Control(String),
+
+    #[error("control protocol error: {0}")]
+    ControlProtocol(String),
+
+    #[error("the dhxpro control socket {0:?} is not available; is the service running?")]
+    ControlUnavailable(PathBuf),
+
+    /// An error reported by the running dhxpro process over the control
+    /// channel. The message is already operator-facing.
+    #[error("{0}")]
+    Remote(String),
 
     #[error("invalid MAC address {input:?}: {reason}")]
     Mac { input: String, reason: String },
@@ -76,6 +90,14 @@ impl Error {
 
     pub fn net(message: impl Into<String>) -> Self {
         Error::Net(message.into())
+    }
+
+    pub fn control(message: impl Into<String>) -> Self {
+        Error::Control(message.into())
+    }
+
+    pub fn control_protocol(message: impl Into<String>) -> Self {
+        Error::ControlProtocol(message.into())
     }
 
     pub fn protocol(message: impl Into<String>) -> Self {

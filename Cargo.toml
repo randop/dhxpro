@@ -1,18 +1,25 @@
 [package]
 name = "dhxpro"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87"
 publish = false
-description = "Static ARM musl DHCPv4 server using io_uring and FeOxDB"
+description = "Static ARM musl DHCPv4 server (dhxpro) and administration tool (dhxtool) using io_uring and FeOxDB"
+default-run = "dhxpro"
 
 [lib]
 name = "dhxpro"
 path = "src/lib.rs"
 
+# The DHCP service. It takes no commands; see dhxtool for everything else.
 [[bin]]
 name = "dhxpro"
 path = "src/main.rs"
+
+# Administration: reservations, status, config-check, preflight, smoke-test.
+[[bin]]
+name = "dhxtool"
+path = "src/tool/main.rs"
 
 [dependencies]
 # Pin feoxdb 0.6.0 with jemalloc off. In this release `io_uring`, `persistent`,

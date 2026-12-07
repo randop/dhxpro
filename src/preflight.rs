@@ -1,8 +1,8 @@
 //! Startup readiness checks and target smoke tests.
 //!
-//! `preflight` validates configuration, io_uring capabilities, interface
+//! `dhxtool preflight` validates configuration, io_uring capabilities, interface
 //! addresses and persistent storage consistency before the DHCP service is
-//! started. It never falls back to a different network or storage backend.
+//! started (the service runs the same checks itself at startup). It never falls back to a different network or storage backend.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -243,8 +243,8 @@ pub fn interface_index(name: &str) -> Option<u32> {
 }
 
 /// Persistent storage smoke test: write a prefixed key, flush, close, reopen,
-/// verify the value, then remove the probe and flush. Used by `smoke-test` on
-/// the target.
+/// verify the value, then remove the probe and flush. Used by
+/// `dhxtool smoke-test` on the target.
 pub fn storage_smoke_test(options: &StoreOptions) -> Result<()> {
     let key = b"dhxpro:probe:v1:smoke-test";
     let value = b"dhxpro-smoke-v1";

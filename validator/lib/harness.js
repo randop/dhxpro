@@ -39,6 +39,7 @@ export const RESERVED = Object.freeze({
 const REQUIRED_ENV = [
   'DHXPRO_E2E_WORKDIR',
   'DHXPRO_E2E_BIN',
+  'DHXPRO_E2E_TOOL_BIN',
   'DHXPRO_E2E_SERVER_NS_PID',
   'DHXPRO_E2E_SERVER_IF',
   'DHXPRO_E2E_SERVER_IP',
@@ -58,6 +59,7 @@ export function readEnvironment() {
   const env = {
     workdir: path.resolve(process.env.DHXPRO_E2E_WORKDIR),
     bin: path.resolve(process.env.DHXPRO_E2E_BIN),
+    toolBin: path.resolve(process.env.DHXPRO_E2E_TOOL_BIN),
     serverNsPid: Number(process.env.DHXPRO_E2E_SERVER_NS_PID),
     serverIf: process.env.DHXPRO_E2E_SERVER_IF,
     serverIp: process.env.DHXPRO_E2E_SERVER_IP,
@@ -74,6 +76,9 @@ export function readEnvironment() {
   }
   if (!existsSync(env.bin)) {
     throw new Error(`dhxpro binary does not exist: ${env.bin}`);
+  }
+  if (!existsSync(env.toolBin)) {
+    throw new Error(`dhxtool binary does not exist: ${env.toolBin}`);
   }
   if (!existsSync(env.workdir)) {
     throw new Error(`validator workdir does not exist: ${env.workdir}`);
@@ -138,15 +143,16 @@ relays:
   return { configPath, storePath };
 }
 
+// dhxtool is the administration CLI; the dhxpro service takes no commands.
 function runCli(env, configPath, args) {
   try {
-    return execFileSync(env.bin, ['--config', configPath, ...args], {
+    return execFileSync(env.toolBin, ['--config', configPath, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (error) {
     const detail = [error.stdout, error.stderr, error.message].filter(Boolean).join('\n');
-    throw new Error(`dhxpro ${args.join(' ')} failed:\n${detail}`);
+    throw new Error(`dhxtool ${args.join(' ')} failed:\n${detail}`);
   }
 }
 
@@ -216,7 +222,7 @@ export class ServerProcess {
     const logFd = openSync(this.logPath, 'w');
     const child = spawn(
       'nsenter',
-      ['-t', String(this.env.serverNsPid), '-n', this.env.bin, '--config', this.configPath, 'serve'],
+      ['-t', String(this.env.serverNsPid), '-n', this.env.bin, '--config', this.configPath],
       { stdio: ['ignore', logFd, logFd] },
     );
     closeSync(logFd);

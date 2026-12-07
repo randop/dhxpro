@@ -15,7 +15,7 @@ Implement dhxpro, a Rust DHCPv4 server for Luckfox Pico Pro / Max embedded Linux
 
 ### Required I/O architecture
 
-Use Linux `io_uring` as the only DHCP network I/O backend and FeOxDB's supported `io_uring`-enabled persistent storage path. Do not implement a `std::net::UdpSocket`, blocking `recvfrom`/`sendto` loop, epoll networking backend, or runtime fallback. If required `io_uring` operations are unavailable, fail startup with a clear diagnostic.
+Use Linux `io_uring` as the only DHCP network I/O backend and FeOxDB's supported `io_uring`-enabled persistent storage path. Do not implement a `std::net::UdpSocket`, blocking `recvfrom`/`sendto` loop, epoll networking backend, or runtime fallback. If required `io_uring` operations are unavailable, fail startup with a clear diagnostic. A service-owned local Unix socket may carry management requests from `dhxtool`; it is not a DHCP packet backend and does not open the store from a second process.
 
 Use a completion-driven DHCP event loop and only kernel features verified on the target. Do not assume newer multishot or buffer-ring features.
 
@@ -84,16 +84,18 @@ dhxpro builds as a static ARM musl executable, runs on the Luckfox firmware, use
 
 ## Milestones
 
-Host verification snapshot (2026-10-21):
+Host verification snapshot (2026-12-05):
 
-- `cargo test`: 132 passed, 0 failed.
+- `cargo test`: 180 passed, 0 failed.
 - `cargo clippy --all-targets -- -D warnings`: clean.
 - DHCPv4 codec is implemented in-tree with no DHCP-crate dependency.
 - `scripts/check-io-uring-abi.sh`: ARMv7 io_uring ABI layout check passed.
 - `scripts/arm-release.sh` + `scripts/check-static-arm.sh`: static `ELF32`
-  ARM binary, 1,080,128 bytes stripped, no `INTERP` or `NEEDED` entries.
+  ARM binaries (`dhxpro` 1,076,024 bytes, `dhxtool` 1,026,880 bytes) stripped,
+  no `INTERP` or `NEEDED` entries.
 - ARM `cargo test --no-run --target armv7-unknown-linux-musleabihf`: passed.
 - Host CLI lifecycle (`config-check`, `preflight`, `smoke-test`, reservation add/list/update/disable/enable/remove): passed.
+- Online reservation management and `status` through the running service's Unix-socket control channel: passed (including a black-box test where a child `dhxtool` changes an in-process service's state).
 - `validator/` pnpm DHCPv4 end-to-end suite in an isolated network namespace: 11/11 passed (direct/relayed DORA, both allocation strategies, reservations, NAK, RELEASE, DECLINE quarantine, INFORM, renewal, option 82, per-subnet state for one MAC, restart persistence).
 - Target hardware, power-loss durability and target RSS have not been run because this host lacks target hardware.
 
@@ -740,5 +742,36 @@ Verify that the exact Luckfox Buildroot kernel permits required io_uring network
 - Unsupported/blocked ring or storage support exits non-zero with a clear diagnostic.
 - The selected io_uring and FeOxDB backends are the only runtime implementations.
 - Tested kernel, firmware, features and recovery results are documented.
+
+**Assisted By:** OpenAI GPT-6
+
+### RAN-186 — Add a service-owned control channel for online administration
+
+- Status: Done
+- Verification: 180 host tests pass, including control framing, stale/live socket handling, socket permissions, remote validation, health status and a black-box test that runs `dhxtool` against an in-process control server. Target-hardware verification is covered by the remaining M1/RAN-185 work.
+- Priority: High
+
+#### Goal
+
+Let `dhxtool` manage reservations and inspect status on a running `dhxpro` without opening FeOxDB from a second process, while keeping the service as the only writer.
+
+#### Tasks
+
+- Serve a Unix domain socket from `dhxpro` after the DHCP socket is bound and before serving traffic.
+- Encode requests and responses with a versioned, length-prefixed postcard frame; require a protocol handshake and cap frames at 1 MiB.
+- Dispatch reservation and status requests to the service's existing `admin` domain logic under the same state lock used by DHCP packet handling.
+- Keep the single-writer coordinator, durable redo journal and exclusive store lock unchanged.
+- Create the socket with mode `0600`; replace only stale sockets and never remove a live socket or a non-socket file.
+- Add an optional absolute `control_socket` configuration key defaulting to `/run/dhxpro.sock`.
+- Use the control channel automatically in `dhxtool reservation` and add `dhxtool status`; fall back to exclusive offline store access only when no live socket exists.
+- Extend unit and black-box tests, configuration examples, architecture documentation and deployment notes.
+
+#### Acceptance criteria
+
+- Reservation list/add/update/disable/enable/remove succeed while `dhxpro` owns the store.
+- A child `dhxtool` process observes and changes the running service's state through the socket.
+- DHCP packet I/O remains io_uring-only; the control channel never opens FeOxDB from a second process.
+- Offline commands still work when the service is stopped, and a stale socket does not block them.
+- Protocol mismatches, malformed frames, unavailable sockets and remote validation failures produce actionable errors without panics.
 
 **Assisted By:** OpenAI GPT-6

@@ -211,6 +211,7 @@ impl FeoxStore {
         self.stats
             .memory_usage
             .fetch_sub(record_size, Ordering::Relaxed);
+        #[allow(deprecated, reason = "fetch_update supports the Rust 1.87 baseline")]
         let _ =
             self.stats
                 .keys_with_ttl

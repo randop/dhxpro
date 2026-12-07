@@ -317,6 +317,7 @@ impl FeoxStore {
                 self.stats.keys_with_ttl.fetch_add(1, Ordering::Relaxed);
             }
             (true, false) => {
+                #[allow(deprecated, reason = "fetch_update supports the Rust 1.87 baseline")]
                 let _ = self.stats.keys_with_ttl.fetch_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
