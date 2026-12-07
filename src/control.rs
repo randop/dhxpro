@@ -35,11 +35,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::admin;
-use crate::uring::{ControlSocketUring, Inactivity};
 use crate::error::{Error, Result};
 use crate::mac::MacAddr;
 use crate::model::ReservationRecord;
 use crate::server::DhcpServer;
+use crate::uring::{ControlSocketUring, Inactivity};
 
 /// Version of the request/response vocabulary. `dhxtool` refuses to operate
 /// against a daemon that speaks a different version.

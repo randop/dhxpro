@@ -26,7 +26,6 @@ pub mod admin;
 pub mod alloc;
 pub mod config;
 pub mod control;
-mod uring;
 pub mod dhcp;
 pub mod error;
 pub mod keys;
@@ -36,5 +35,6 @@ pub mod net;
 pub mod preflight;
 pub mod server;
 pub mod storage;
+mod uring;
 
 pub use error::{Error, Result};
