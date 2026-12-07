@@ -28,7 +28,9 @@ use crate::storage::StateCoordinator;
 /// Result of a DISCOVER address selection.
 #[derive(Debug, Clone)]
 pub struct Offer {
+    /// The durable offer entry that was recorded.
     pub entry: LeaseEntry,
+    /// True when the address came from a fixed reservation.
     pub reserved: bool,
     /// True when an existing durable offer/lease was reused.
     pub reused: bool,
@@ -107,6 +109,11 @@ fn load_blocked(
 ///
 /// Returns `Ok(None)` when the subnet is exhausted. Storage failures are
 /// returned as errors; the caller must not send an offer in either case.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written, or when an
+/// enabled reservation points at an address that cannot be handed out.
 pub fn offer_address(
     coordinator: &mut StateCoordinator,
     subnet: &SubnetConfig,
@@ -148,57 +155,17 @@ pub fn offer_address(
     let blocked = load_blocked(coordinator, subnet, mac, now)?;
 
     // 2. Honor an enabled fixed reservation.
-    if let Some(reservation) = coordinator.reservation(mac)? {
-        if let Some(entry) = reservation.entries_by_subnet.get(&subnet.id) {
-            if entry.enabled {
-                if !subnet.is_valid_reservation_ip(entry.ip) {
-                    return Err(Error::state(format!(
-                        "reservation for {mac} in subnet {:?} points at {} which is not a valid \
-                         reservation address in {}",
-                        subnet.id, entry.ip, subnet.cidr
-                    )));
-                }
-                match blocked.owners.get(&entry.ip) {
-                    Some(owner) if owner.role == OwnerRole::Decline => {
-                        return Err(Error::state(format!(
-                            "address {} for {mac} in subnet {:?} is quarantined after a decline until {}",
-                            entry.ip, subnet.id, owner.expires_at
-                        )))
-                    }
-                    Some(owner) if owner.mac != mac => {
-                        return Err(Error::state(format!(
-                            "reservation conflict: {} is reserved for {mac} in subnet {:?} but \
-                             owned by {} ({:?})",
-                            entry.ip, subnet.id, owner.mac, owner.role
-                        )))
-                    }
-                    _ => {}
-                }
-                let lease = make_offer_entry(
-                    subnet,
-                    entry.ip,
-                    existing.as_ref(),
-                    client_id,
-                    hostname,
-                    now,
-                );
-                let owner = IpOwner {
-                    ip: entry.ip,
-                    subnet_id: subnet.id.clone(),
-                    mac,
-                    role: OwnerRole::Offer,
-                    generation: lease.generation,
-                    expires_at: lease.offer_expires_at,
-                    updated_at: now,
-                };
-                commit_offer(coordinator, mac, &lease, &owner, None, now)?;
-                return Ok(Some(Offer {
-                    entry: lease,
-                    reserved: true,
-                    reused: false,
-                }));
-            }
-        }
+    if let Some(offer) = reserved_offer(
+        coordinator,
+        subnet,
+        mac,
+        existing.as_ref(),
+        client_id,
+        hostname,
+        now,
+        &blocked,
+    )? {
+        return Ok(Some(offer));
     }
 
     // 3. Run the configured allocator.
@@ -245,6 +212,81 @@ fn owner_matches(
     }
 }
 
+/// Offer the enabled fixed reservation for `mac` in `subnet`, if any.
+///
+/// Returns `Ok(None)` when there is no enabled reservation to honor. The
+/// generation and history of the previous binding, `existing`, are carried
+/// into the new offer entry.
+///
+/// # Errors
+///
+/// Returns an error when the reservation points at an address that is not a
+/// valid reservation address, is quarantined after a decline, or is claimed
+/// by another MAC in the IP-owner index.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct input of the offer policy; bundling them would obscure the call sites"
+)]
+fn reserved_offer(
+    coordinator: &mut StateCoordinator,
+    subnet: &SubnetConfig,
+    mac: MacAddr,
+    existing: Option<&LeaseEntry>,
+    client_id: Option<&[u8]>,
+    hostname: Option<&str>,
+    now: u64,
+    blocked: &Blocked,
+) -> Result<Option<Offer>> {
+    let Some(reservation) = coordinator.reservation(mac)? else {
+        return Ok(None);
+    };
+    let Some(entry) = reservation.entries_by_subnet.get(&subnet.id) else {
+        return Ok(None);
+    };
+    if !entry.enabled {
+        return Ok(None);
+    }
+    if !subnet.is_valid_reservation_ip(entry.ip) {
+        return Err(Error::state(format!(
+            "reservation for {mac} in subnet {:?} points at {} which is not a valid \
+             reservation address in {}",
+            subnet.id, entry.ip, subnet.cidr
+        )));
+    }
+    match blocked.owners.get(&entry.ip) {
+        Some(owner) if owner.role == OwnerRole::Decline => {
+            return Err(Error::state(format!(
+                "address {} for {mac} in subnet {:?} is quarantined after a decline until {}",
+                entry.ip, subnet.id, owner.expires_at
+            )))
+        }
+        Some(owner) if owner.mac != mac => {
+            return Err(Error::state(format!(
+                "reservation conflict: {} is reserved for {mac} in subnet {:?} but \
+                 owned by {} ({:?})",
+                entry.ip, subnet.id, owner.mac, owner.role
+            )))
+        }
+        _ => {}
+    }
+    let lease = make_offer_entry(subnet, entry.ip, existing, client_id, hostname, now);
+    let owner = IpOwner {
+        ip: entry.ip,
+        subnet_id: subnet.id.clone(),
+        mac,
+        role: OwnerRole::Offer,
+        generation: lease.generation,
+        expires_at: lease.offer_expires_at,
+        updated_at: now,
+    };
+    commit_offer(coordinator, mac, &lease, &owner, None, now)?;
+    Ok(Some(Offer {
+        entry: lease,
+        reserved: true,
+        reused: false,
+    }))
+}
+
 fn make_offer_entry(
     subnet: &SubnetConfig,
     ip: Ipv4Addr,
@@ -259,13 +301,11 @@ fn make_offer_entry(
         client_id: client_id.map(ToOwned::to_owned),
         hostname: hostname.map(ToOwned::to_owned),
         state: LeaseState::Offered,
-        lease_started_at: existing.map(|entry| entry.lease_started_at).unwrap_or(0),
+        lease_started_at: existing.map_or(0, |entry| entry.lease_started_at),
         lease_expires_at: 0,
         offer_expires_at: now.saturating_add(u64::from(subnet.offer_hold_seconds)),
         declined_until: 0,
-        generation: existing
-            .map(|entry| entry.generation.saturating_add(1))
-            .unwrap_or(1),
+        generation: existing.map_or(1, |entry| entry.generation.saturating_add(1)),
         updated_at: now,
     }
 }
@@ -325,8 +365,7 @@ fn next_meta(
 ) -> Result<SubnetMeta> {
     let generation = coordinator
         .subnet_meta(&subnet.id)?
-        .map(|meta| meta.generation.saturating_add(1))
-        .unwrap_or(1);
+        .map_or(1, |meta| meta.generation.saturating_add(1));
     Ok(SubnetMeta {
         subnet_id: subnet.id.clone(),
         cursor: subnet.next_cursor(chosen),
@@ -392,6 +431,11 @@ fn next_random(
 ///
 /// Revalidates the durable lease record and IP-owner index immediately before
 /// writing, so a stale pending offer can never authorize an ACK.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written, or when the
+/// durable lease record is missing or fails revalidation.
 pub fn commit_lease(
     coordinator: &mut StateCoordinator,
     subnet: &SubnetConfig,
@@ -497,6 +541,11 @@ pub fn commit_lease(
 /// Used for INIT-REBOOT requests where the client asks for its reserved
 /// address before any offer exists in the store. The reservation itself is the
 /// durable authorization; the IP-owner index must not name another MAC.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written, or when another
+/// MAC currently claims the reserved address.
 pub fn activate_reservation(
     coordinator: &mut StateCoordinator,
     subnet: &SubnetConfig,
@@ -545,9 +594,7 @@ pub fn activate_reservation(
         ..Default::default()
     });
     let existing = record.entries_by_subnet.get(&subnet.id);
-    let generation = existing
-        .map(|entry| entry.generation.saturating_add(1))
-        .unwrap_or(1);
+    let generation = existing.map_or(1, |entry| entry.generation.saturating_add(1));
     let entry = LeaseEntry {
         subnet_id: subnet.id.clone(),
         ip,
@@ -585,6 +632,10 @@ pub fn activate_reservation(
 }
 
 /// Delete a matching lease binding on DHCPRELEASE.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written.
 pub fn release_lease(
     coordinator: &mut StateCoordinator,
     subnet: &SubnetConfig,
@@ -627,6 +678,10 @@ pub fn release_lease(
 }
 
 /// Quarantine an address after DHCPDECLINE.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written.
 pub fn decline_lease(
     coordinator: &mut StateCoordinator,
     subnet: &SubnetConfig,
@@ -719,6 +774,10 @@ fn owner_cleanup_op(
 ///
 /// Only removes entries whose generation still matches the IP-owner record, so
 /// a newer binding created for the same address is never disturbed.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written.
 pub fn expire_state(
     coordinator: &mut StateCoordinator,
     now: u64,
@@ -789,7 +848,7 @@ mod tests {
 
     fn config_for(strategy: &str, start: &str, end: &str, lease: u32) -> Config {
         let yaml = format!(
-            r#"
+            r"
 schema_version: 1
 storage:
   path: /tmp/unused.feox
@@ -814,7 +873,7 @@ subnets:
     offer_hold_seconds: 30
     decline_hold_seconds: 60
     allocation_strategy: {strategy}
-"#
+"
         );
         Config::parse_str(&yaml).unwrap()
     }

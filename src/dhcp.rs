@@ -1,8 +1,9 @@
-//! DHCPv4 packet parsing, validation and response encoding.
+//! `DHCPv4` packet parsing, validation and response encoding.
 //!
-//! This is a small, purpose-built DHCPv4 codec for the options dhxpro needs.
-//! It performs no network I/O. Packets delivered by the io_uring receive path
-//! are parsed here, and response bytes are produced for the send path.
+//! This is a small, purpose-built `DHCPv4` codec for the options `dhxpro`
+//! needs. It performs no network I/O. Packets delivered by the `io_uring`
+//! receive path are parsed here, and response bytes are produced for the send
+//! path.
 //!
 //! The codec deliberately rejects ambiguous wire input rather than guessing:
 //! truncated options, critical-option duplicates, option overload and invalid
@@ -23,7 +24,9 @@ pub const MIN_REPLY_LEN: usize = 300;
 /// Smallest reply size dhxpro will honor from client option 57.
 pub const MIN_CLIENT_MESSAGE_SIZE: u16 = 300;
 
+/// BOOTP opcode for a message sent by a client.
 pub const BOOTREQUEST: u8 = 1;
+/// BOOTP opcode for a message sent by a server.
 pub const BOOTREPLY: u8 = 2;
 
 const HTYPE_ETHERNET: u8 = 1;
@@ -36,28 +39,48 @@ const OPTION_OVERLOAD: u8 = 52;
 /// DHCP option codes used by dhxpro. Unknown codes are retained when needed,
 /// for example in a client parameter-request list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum OptionCode {
+    /// Subnet mask, option 1.
     SubnetMask,
+    /// Router list, option 3.
     Router,
+    /// DNS server list, option 6.
     DomainNameServer,
+    /// Client hostname, option 12.
     Hostname,
+    /// Domain name, option 15.
     DomainName,
+    /// Broadcast address, option 28.
     BroadcastAddr,
+    /// Requested IP address, option 50.
     RequestedIpAddress,
+    /// Address lease time, option 51.
     AddressLeaseTime,
+    /// Message type, option 53.
     MessageType,
+    /// Server identifier, option 54.
     ServerIdentifier,
+    /// Parameter request list, option 55.
     ParameterRequestList,
+    /// Human-readable message, option 56.
     Message,
+    /// Maximum DHCP message size, option 57.
     MaxMessageSize,
+    /// Renewal (T1) time, option 58.
     Renewal,
+    /// Rebinding (T2) time, option 59.
     Rebinding,
+    /// Client identifier, option 61.
     ClientIdentifier,
+    /// Relay agent information, option 82.
     RelayAgentInformation,
-    Unknown(u8),
+    /// Any option this build does not model.
+    Unknown(#[doc = "The raw wire code."] u8),
 }
 
 impl OptionCode {
+    /// Maps a raw option code to its typed form.
     pub const fn from_u8(code: u8) -> Self {
         match code {
             1 => Self::SubnetMask,
@@ -81,6 +104,7 @@ impl OptionCode {
         }
     }
 
+    /// The raw wire code of this option.
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::SubnetMask => 1,
@@ -107,20 +131,32 @@ impl OptionCode {
 
 /// DHCP message type (option 53).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MessageType {
+    /// DHCPDISCOVER.
     Discover,
+    /// DHCPOFFER.
     Offer,
+    /// DHCPREQUEST.
     Request,
+    /// DHCPDECLINE.
     Decline,
+    /// DHCPACK.
     Ack,
+    /// DHCPNAK.
     Nak,
+    /// DHCPRELEASE.
     Release,
+    /// DHCPINFORM.
     Inform,
+    /// DHCPFORCERENEW.
     ForceRenew,
-    Unknown(u8),
+    /// Any value this build does not model.
+    Unknown(#[doc = "The raw option 53 value."] u8),
 }
 
 impl MessageType {
+    /// Maps a raw option 53 value to its typed form.
     pub const fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Discover,
@@ -136,6 +172,7 @@ impl MessageType {
         }
     }
 
+    /// The raw option 53 value of this type.
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Discover => 1,
@@ -154,28 +191,53 @@ impl MessageType {
 
 /// A decoded DHCP option value.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DhcpOption {
+    /// Subnet mask, option 1.
     SubnetMask(Ipv4Addr),
+    /// Router list, option 3.
     Router(Vec<Ipv4Addr>),
+    /// DNS server list, option 6.
     DomainNameServer(Vec<Ipv4Addr>),
+    /// Client hostname, option 12.
     Hostname(String),
+    /// Domain name, option 15.
     DomainName(String),
+    /// Broadcast address, option 28.
     BroadcastAddr(Ipv4Addr),
+    /// Requested IP address, option 50.
     RequestedIpAddress(Ipv4Addr),
+    /// Address lease time in seconds, option 51.
     AddressLeaseTime(u32),
+    /// Message type, option 53.
     MessageType(MessageType),
+    /// Server identifier, option 54.
     ServerIdentifier(Ipv4Addr),
+    /// Parameter request list, option 55.
     ParameterRequestList(Vec<OptionCode>),
+    /// Human-readable message, option 56.
     Message(String),
+    /// Maximum message size, option 57.
     MaxMessageSize(u16),
+    /// Renewal (T1) time in seconds, option 58.
     Renewal(u32),
+    /// Rebinding (T2) time in seconds, option 59.
     Rebinding(u32),
+    /// Client identifier, option 61.
     ClientIdentifier(Vec<u8>),
+    /// Relay agent information, option 82.
     RelayAgentInformation(Vec<u8>),
-    Unknown { code: u8, data: Vec<u8> },
+    /// Any option this build does not model.
+    Unknown {
+        /// The raw wire code.
+        code: u8,
+        /// The raw wire value.
+        data: Vec<u8>,
+    },
 }
 
 impl DhcpOption {
+    /// The raw wire code of this option.
     pub fn code(&self) -> u8 {
         match self {
             Self::SubnetMask(_) => OptionCode::SubnetMask.as_u8(),
@@ -238,14 +300,17 @@ pub struct Options {
 }
 
 impl Options {
+    /// Inserts an option, replacing any previous value with the same code.
     pub fn insert(&mut self, option: DhcpOption) {
         self.entries.insert(option.code(), option);
     }
 
+    /// Returns the option with the given code, if present.
     pub fn get(&self, code: OptionCode) -> Option<&DhcpOption> {
         self.entries.get(&code.as_u8())
     }
 
+    /// Removes the option with the given code.
     pub fn remove(&mut self, code: OptionCode) {
         self.entries.remove(&code.as_u8());
     }
@@ -260,14 +325,14 @@ impl Options {
             }
             let mut value = Vec::new();
             option.encode_value(&mut value);
-            if value.len() > usize::from(u8::MAX) {
-                return Err(Error::protocol(format!(
+            let length = u8::try_from(value.len()).map_err(|_| {
+                Error::protocol(format!(
                     "option {code} is {} bytes; the DHCP option length is limited to 255",
                     value.len()
-                )));
-            }
+                ))
+            })?;
             out.push(code);
-            out.push(value.len() as u8);
+            out.push(length);
             out.extend_from_slice(&value);
         }
         out.push(OPTION_END);
@@ -295,20 +360,24 @@ pub struct Message {
 
 impl Message {
     /// Construct a BOOTREQUEST with an Ethernet client address.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `MacAddr::LEN` no longer fits in a `u8`.
     pub fn new(
         xid: u32,
         ciaddr: Ipv4Addr,
         yiaddr: Ipv4Addr,
         siaddr: Ipv4Addr,
         giaddr: Ipv4Addr,
-        chaddr: &[u8; MacAddr::LEN],
+        mac: &[u8; MacAddr::LEN],
     ) -> Self {
         let mut client = [0u8; 16];
-        client[..MacAddr::LEN].copy_from_slice(chaddr);
+        client[..MacAddr::LEN].copy_from_slice(mac);
         Self {
             op: BOOTREQUEST,
             htype: HTYPE_ETHERNET,
-            hlen: MacAddr::LEN as u8,
+            hlen: u8::try_from(MacAddr::LEN).expect("an Ethernet MAC length fits in u8"),
             hops: 0,
             xid,
             secs: 0,
@@ -322,64 +391,82 @@ impl Message {
         }
     }
 
+    /// The BOOTP opcode.
     pub fn opcode(&self) -> u8 {
         self.op
     }
 
+    /// The hardware address type.
     pub fn htype(&self) -> u8 {
         self.htype
     }
 
+    /// The hardware address length.
     pub fn hlen(&self) -> u8 {
         self.hlen
     }
 
+    /// The hop count.
     pub fn hops(&self) -> u8 {
         self.hops
     }
 
+    /// The transaction identifier.
     pub fn xid(&self) -> u32 {
         self.xid
     }
 
+    /// The flags word.
     pub fn flags(&self) -> u16 {
         self.flags
     }
 
+    /// True when the client asked for broadcast replies.
     pub fn broadcast(&self) -> bool {
         self.flags & BROADCAST_FLAG != 0
     }
 
+    /// The client IP address.
     pub fn ciaddr(&self) -> Ipv4Addr {
         self.ciaddr
     }
 
+    /// The "your" IP address.
     pub fn yiaddr(&self) -> Ipv4Addr {
         self.yiaddr
     }
 
+    /// The server IP address.
     pub fn siaddr(&self) -> Ipv4Addr {
         self.siaddr
     }
 
+    /// The relay agent IP address.
     pub fn giaddr(&self) -> Ipv4Addr {
         self.giaddr
     }
 
+    /// The client hardware address.
     pub fn chaddr(&self) -> &[u8; 16] {
         &self.chaddr
     }
 
+    /// The decoded option area.
     pub fn opts(&self) -> &Options {
         &self.options
     }
 
+    /// The decoded option area, mutable.
     pub fn opts_mut(&mut self) -> &mut Options {
         &mut self.options
     }
 
     /// Encode a complete DHCP message, including the magic cookie and END
     /// option. The caller is responsible for any minimum-size padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an option cannot be represented on the wire.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(512);
         out.push(self.op);
@@ -404,6 +491,11 @@ impl Message {
     /// Decode a DHCP message and its option area. Request-specific validation
     /// (BOOTREQUEST, Ethernet, message type, client identity) is performed by
     /// [`parse_request`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the packet is too short, the magic cookie is
+    /// wrong, or an option is truncated or duplicated.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < MIN_PACKET_LEN {
             return Err(Error::protocol(format!(
@@ -437,30 +529,44 @@ impl Message {
     }
 }
 
-/// An inbound DHCPv4 client request.
+/// An inbound `DHCPv4` client request.
 #[derive(Debug, Clone)]
 pub struct ParsedRequest {
+    /// The option 53 message type.
     pub message_type: MessageType,
+    /// The client hardware address.
     pub mac: MacAddr,
+    /// The option 61 client identifier, if present.
     pub client_id: Option<Vec<u8>>,
+    /// The option 12 hostname, if present.
     pub hostname: Option<String>,
+    /// The option 50 requested address, if present.
     pub requested_ip: Option<Ipv4Addr>,
+    /// The option 54 server identifier, if present.
     pub server_identifier: Option<Ipv4Addr>,
+    /// The option 57 maximum message size, if present.
     pub max_message_size: Option<u16>,
+    /// The option 55 parameter request list.
     pub parameter_request_list: Vec<OptionCode>,
+    /// The option 82 relay agent information, if present.
     pub relay_agent: Option<Vec<u8>>,
+    /// True when the client set the broadcast flag.
     pub broadcast: bool,
+    /// The relay agent address (giaddr).
     pub giaddr: Ipv4Addr,
+    /// The client address (ciaddr).
     pub ciaddr: Ipv4Addr,
     xid: u32,
     flags: u16,
 }
 
 impl ParsedRequest {
+    /// The transaction identifier.
     pub fn xid(&self) -> u32 {
         self.xid
     }
 
+    /// True when the message arrived through a relay agent.
     pub fn is_relayed(&self) -> bool {
         !self.giaddr.is_unspecified()
     }
@@ -624,7 +730,12 @@ fn decode_text(value: &[u8]) -> String {
     String::from_utf8_lossy(value).into_owned()
 }
 
-/// Parse and validate an inbound DHCPv4 client message.
+/// Parse and validate an inbound `DHCPv4` client message.
+///
+/// # Errors
+///
+/// Returns an error when the packet is not a valid Ethernet BOOTREQUEST from
+/// a usable unicast client, or when a critical option is malformed.
 pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest> {
     let message = Message::decode(bytes)?;
 
@@ -640,7 +751,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest> {
             message.htype
         )));
     }
-    if message.hlen != MacAddr::LEN as u8 {
+    if message.hlen != u8::try_from(MacAddr::LEN).unwrap_or(u8::MAX) {
         return Err(Error::protocol(format!(
             "unsupported hardware address length {}",
             message.hlen
@@ -727,32 +838,58 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest> {
     })
 }
 
+/// Whether a reply carries the lease-timing options 51/58/59.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeaseOptions {
+    /// Omit options 51/58/59 (NAK and DHCPINFORM replies).
+    Omitted,
+    /// Include options 51/58/59 (OFFER and ACK replies).
+    Included,
+}
+
 /// Build a DHCPOFFER for `ip`.
+///
+/// # Errors
+///
+/// Returns an error when the reply cannot be encoded or cannot fit the
+/// client's maximum message size.
 pub fn build_offer(
     request: &ParsedRequest,
     subnet: &SubnetConfig,
     ip: Ipv4Addr,
 ) -> Result<Vec<u8>> {
-    build_reply(request, subnet, MessageType::Offer, ip, true, None)
-}
-
-/// Build a DHCPACK. `yiaddr` is zero for DHCPINFORM replies.
-pub fn build_ack(
-    request: &ParsedRequest,
-    subnet: &SubnetConfig,
-    yiaddr: Ipv4Addr,
-    include_lease: bool,
-) -> Result<Vec<u8>> {
     build_reply(
         request,
         subnet,
-        MessageType::Ack,
-        yiaddr,
-        include_lease,
+        MessageType::Offer,
+        ip,
+        LeaseOptions::Included,
         None,
     )
 }
 
+/// Build a DHCPACK. `yiaddr` is zero for DHCPINFORM replies.
+///
+/// # Errors
+///
+/// Returns an error when the reply cannot be encoded or cannot fit the
+/// client's maximum message size.
+pub fn build_ack(
+    request: &ParsedRequest,
+    subnet: &SubnetConfig,
+    yiaddr: Ipv4Addr,
+    lease: LeaseOptions,
+) -> Result<Vec<u8>> {
+    build_reply(request, subnet, MessageType::Ack, yiaddr, lease, None)
+}
+
+/// Build a DHCPNAK carrying `reason` as option 56.
+///
+/// # Errors
+///
+/// Returns an error when the reply cannot be encoded or cannot fit the
+/// client's maximum message size.
 pub fn build_nak(request: &ParsedRequest, subnet: &SubnetConfig, reason: &str) -> Result<Vec<u8>> {
     // Option 56 carries at most 255 bytes. Diagnostics can include IDs and
     // addresses, so bound the text instead of refusing to send the NAK.
@@ -762,7 +899,7 @@ pub fn build_nak(request: &ParsedRequest, subnet: &SubnetConfig, reason: &str) -
         subnet,
         MessageType::Nak,
         Ipv4Addr::UNSPECIFIED,
-        false,
+        LeaseOptions::Omitted,
         Some(reason),
     )
 }
@@ -783,7 +920,7 @@ fn build_reply(
     subnet: &SubnetConfig,
     kind: MessageType,
     yiaddr: Ipv4Addr,
-    include_lease: bool,
+    lease: LeaseOptions,
     message: Option<&str>,
 ) -> Result<Vec<u8>> {
     let mut reply = Message::new(
@@ -814,7 +951,7 @@ fn build_reply(
                 options.insert(DhcpOption::DomainName(domain.clone()));
             }
             options.insert(DhcpOption::BroadcastAddr(subnet.broadcast()));
-            if include_lease {
+            if lease == LeaseOptions::Included {
                 options.insert(DhcpOption::AddressLeaseTime(subnet.lease_seconds));
                 options.insert(DhcpOption::Renewal(subnet.t1()));
                 options.insert(DhcpOption::Rebinding(subnet.t2()));
@@ -888,9 +1025,9 @@ pub fn message_type_name(kind: MessageType) -> &'static str {
 pub(crate) mod test_support {
     use super::*;
 
-    pub const CLIENT_MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    pub(crate) const CLIENT_MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
 
-    pub fn encode(message: &Message) -> Vec<u8> {
+    pub(crate) fn encode(message: &Message) -> Vec<u8> {
         let mut buf = message.encode().unwrap();
         if buf.len() < MIN_PACKET_LEN {
             buf.resize(MIN_PACKET_LEN, 0);
@@ -898,7 +1035,7 @@ pub(crate) mod test_support {
         buf
     }
 
-    pub fn base(kind: MessageType) -> Message {
+    pub(crate) fn base(kind: MessageType) -> Message {
         let mut message = Message::new(
             0x1234_5678,
             Ipv4Addr::UNSPECIFIED,
@@ -912,7 +1049,7 @@ pub(crate) mod test_support {
         message
     }
 
-    pub fn discover() -> Vec<u8> {
+    pub(crate) fn discover() -> Vec<u8> {
         let mut message = base(MessageType::Discover);
         message.opts_mut().insert(DhcpOption::ClientIdentifier(
             [vec![1], CLIENT_MAC.to_vec()].concat(),
@@ -930,13 +1067,17 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn discover_mac(mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn discover_mac(mac: [u8; 6]) -> Vec<u8> {
         let mut message = base(MessageType::Discover);
         message.chaddr[..MacAddr::LEN].copy_from_slice(&mac);
         encode(&message)
     }
 
-    pub fn selecting_request(requested: Ipv4Addr, server: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn selecting_request(
+        requested: Ipv4Addr,
+        server: Ipv4Addr,
+        mac: [u8; 6],
+    ) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             Ipv4Addr::UNSPECIFIED,
@@ -957,7 +1098,7 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn init_reboot_request(requested: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn init_reboot_request(requested: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             Ipv4Addr::UNSPECIFIED,
@@ -975,7 +1116,7 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn renew_request(ciaddr: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn renew_request(ciaddr: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             ciaddr,
@@ -990,7 +1131,7 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn decline(ip: Ipv4Addr, server: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn decline(ip: Ipv4Addr, server: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             Ipv4Addr::UNSPECIFIED,
@@ -1011,11 +1152,15 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn release(ip: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn release(ip: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
         release_with_server(ip, None, mac)
     }
 
-    pub fn release_with_server(ip: Ipv4Addr, server: Option<Ipv4Addr>, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn release_with_server(
+        ip: Ipv4Addr,
+        server: Option<Ipv4Addr>,
+        mac: [u8; 6],
+    ) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             ip,
@@ -1035,7 +1180,7 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn inform(ciaddr: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
+    pub(crate) fn inform(ciaddr: Ipv4Addr, mac: [u8; 6]) -> Vec<u8> {
         let mut message = Message::new(
             0x1234_5678,
             ciaddr,
@@ -1050,7 +1195,7 @@ pub(crate) mod test_support {
         encode(&message)
     }
 
-    pub fn relayed_discover(giaddr: Ipv4Addr) -> Vec<u8> {
+    pub(crate) fn relayed_discover(giaddr: Ipv4Addr) -> Vec<u8> {
         let mut message = base(MessageType::Discover);
         message.giaddr = giaddr;
         message.hops = 1;
@@ -1194,8 +1339,7 @@ mod tests {
         bytes.truncate(200);
         assert!(parse_request(&bytes).is_err());
 
-        let bytes = encode(&base(MessageType::Discover));
-        let mut malformed = bytes.clone();
+        let mut malformed = encode(&base(MessageType::Discover));
         malformed[241] = 250;
         let error = parse_request(&malformed).unwrap_err().to_string();
         assert!(error.contains("remain"), "{error}");
@@ -1307,7 +1451,13 @@ mod tests {
     fn inform_ack_has_no_lease_time_or_yiaddr() {
         let request = parse_request(&inform(Ipv4Addr::new(192, 168, 1, 77), CLIENT_MAC)).unwrap();
         let subnet = test_subnet();
-        let bytes = build_ack(&request, &subnet, Ipv4Addr::UNSPECIFIED, false).unwrap();
+        let bytes = build_ack(
+            &request,
+            &subnet,
+            Ipv4Addr::UNSPECIFIED,
+            LeaseOptions::Omitted,
+        )
+        .unwrap();
         let reply = Message::decode(&bytes).unwrap();
         assert_eq!(reply.yiaddr(), Ipv4Addr::UNSPECIFIED);
         assert_eq!(

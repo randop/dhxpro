@@ -17,14 +17,21 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 
+/// The only configuration schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
-pub const MAX_LEASE_SECONDS: u32 = 2_592_000; // 30 days
+/// Upper bound for `lease_seconds` (30 days).
+pub const MAX_LEASE_SECONDS: u32 = 2_592_000;
+/// Lower bound for `lease_seconds`.
 pub const MIN_LEASE_SECONDS: u32 = 60;
 const DEFAULT_CONTROL_SOCKET_PATH: &str = "/run/dhxpro.sock";
 
+/// How the dynamic pool is walked when picking a free address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AllocationStrategy {
+    /// Scan the range in order, resuming from a persisted cursor.
     Incremental,
+    /// Draw uniformly from the remaining eligible addresses.
     Random,
 }
 
@@ -37,64 +44,90 @@ impl fmt::Display for AllocationStrategy {
     }
 }
 
+/// `FeOxDB` store location and sizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageConfig {
+    /// Path of the store file.
     pub path: PathBuf,
+    /// Size of one store file, in MiB.
     pub file_size_mib: u64,
+    /// In-memory cache budget, in MiB.
     pub max_memory_mib: u64,
+    /// Hash bits of the store index.
     pub hash_bits: u32,
 }
 
 impl StorageConfig {
+    /// Size of one store file, in bytes.
     pub fn file_size_bytes(&self) -> u64 {
         self.file_size_mib * 1024 * 1024
     }
 
+    /// In-memory cache budget, in bytes.
     pub fn max_memory_bytes(&self) -> usize {
-        (self.max_memory_mib * 1024 * 1024) as usize
+        usize::try_from(self.max_memory_mib * 1024 * 1024).unwrap_or(usize::MAX)
     }
 }
 
+/// One validated subnet scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubnetConfig {
+    /// Stable subnet identifier.
     pub id: String,
     /// Directly connected interface. `None` means the subnet is only
     /// reachable through a configured relay mapping.
     pub interface: Option<String>,
+    /// The subnet CIDR.
     pub cidr: Ipv4Net,
+    /// The address this server identifies as.
     pub server_identifier: Ipv4Addr,
+    /// Inclusive start of the dynamic range.
     pub range_start: Ipv4Addr,
+    /// Inclusive end of the dynamic range.
     pub range_end: Ipv4Addr,
     /// Addresses that must never be handed out. Always includes the network
     /// address, broadcast address and server identifier.
     pub exclusions: BTreeSet<Ipv4Addr>,
+    /// Exclusions the operator listed explicitly.
     pub configured_exclusions: Vec<Ipv4Addr>,
+    /// Router list (option 3).
     pub routers: Vec<Ipv4Addr>,
+    /// DNS server list (option 6).
     pub dns_servers: Vec<Ipv4Addr>,
+    /// Domain name (option 15), if configured.
     pub domain_name: Option<String>,
+    /// Lease lifetime in seconds (option 51).
     pub lease_seconds: u32,
+    /// How long an offer blocks the address, in seconds.
     pub offer_hold_seconds: u32,
+    /// How long a decline quarantines the address, in seconds.
     pub decline_hold_seconds: u32,
+    /// Dynamic allocation strategy.
     pub allocation_strategy: AllocationStrategy,
 }
 
 impl SubnetConfig {
+    /// Prefix length of the CIDR.
     pub fn prefix_len(&self) -> u8 {
         self.cidr.prefix_len()
     }
 
+    /// Network address of the subnet.
     pub fn network(&self) -> Ipv4Addr {
         self.cidr.network()
     }
 
+    /// Netmask of the subnet.
     pub fn netmask(&self) -> Ipv4Addr {
         self.cidr.netmask()
     }
 
+    /// Broadcast address of the subnet.
     pub fn broadcast(&self) -> Ipv4Addr {
         self.cidr.broadcast()
     }
 
+    /// True when `ip` is inside the subnet.
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         self.cidr.contains(&ip)
     }
@@ -104,6 +137,7 @@ impl SubnetConfig {
         self.contains(ip) && ip != self.network() && ip != self.broadcast()
     }
 
+    /// True when `ip` must never be handed out.
     pub fn is_excluded(&self, ip: Ipv4Addr) -> bool {
         self.exclusions.contains(&ip)
     }
@@ -122,6 +156,7 @@ impl SubnetConfig {
         self.is_usable_host(ip) && !self.is_excluded(ip) && ip != self.server_identifier
     }
 
+    /// Number of addresses in the dynamic range, inclusive of both ends.
     pub fn range_len(&self) -> u64 {
         u64::from(u32::from(self.range_end)) - u64::from(u32::from(self.range_start)) + 1
     }
@@ -135,10 +170,12 @@ impl SubnetConfig {
         }
     }
 
+    /// Renewal (T1, option 58) time in seconds.
     pub fn t1(&self) -> u32 {
         (self.lease_seconds / 2).max(1)
     }
 
+    /// Rebinding (T2, option 59) time in seconds.
     pub fn t2(&self) -> u32 {
         (self.lease_seconds / 8 * 7)
             .max(self.t1() + 1)
@@ -146,27 +183,42 @@ impl SubnetConfig {
     }
 }
 
+/// One relay-agent mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayConfig {
+    /// The relay agent address on the remote subnet.
     pub giaddr: Ipv4Addr,
+    /// The subnet the relay serves.
     pub subnet_id: String,
 }
 
+/// A fully validated configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// The schema version the file declared.
     pub schema_version: u32,
+    /// Validated storage settings.
     pub storage: StorageConfig,
     /// Optional override for the `dhxtool` control socket. When absent the
     /// socket defaults to `/run/dhxpro.sock`.
     pub control_socket: Option<PathBuf>,
+    /// Whether this server is authoritative for its subnets.
     pub authoritative: bool,
+    /// All subnets, in configuration order.
     pub subnets: Vec<SubnetConfig>,
+    /// All relay mappings, in configuration order.
     pub relays: Vec<RelayConfig>,
     subnet_index: HashMap<String, usize>,
     relay_index: HashMap<Ipv4Addr, usize>,
 }
 
 impl Config {
+    /// Load and validate the configuration file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read, is not valid YAML, or
+    /// fails validation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let text = fs::read_to_string(path).map_err(|source| Error::ConfigIo {
@@ -179,6 +231,11 @@ impl Config {
         })
     }
 
+    /// Parse and validate a configuration from YAML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is not valid YAML or fails validation.
     pub fn parse_str(text: &str) -> Result<Self> {
         let raw: RawConfig = serde_yaml::from_str(text).map_err(|source| Error::ConfigParse {
             path: PathBuf::from("<memory>"),
@@ -187,10 +244,16 @@ impl Config {
         Self::from_raw(raw)
     }
 
+    /// The subnet with the given identifier, if present.
     pub fn subnet(&self, id: &str) -> Option<&SubnetConfig> {
         self.subnet_index.get(id).map(|index| &self.subnets[*index])
     }
 
+    /// The subnet with the given identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no subnet has the given identifier.
     pub fn subnet_by_id(&self, id: &str) -> Result<&SubnetConfig> {
         self.subnet(id)
             .ok_or_else(|| Error::config(format!("unknown subnet id {id:?}")))
@@ -205,6 +268,7 @@ impl Config {
             .map(|index| &self.subnets[*index])
     }
 
+    /// All subnets directly attached to the given interface.
     pub fn subnets_on_interface<'a>(
         &'a self,
         interface: &'a str,
@@ -214,6 +278,7 @@ impl Config {
             .filter(move |subnet| subnet.interface.as_deref() == Some(interface))
     }
 
+    /// The set of interface names referenced by any subnet.
     pub fn configured_interfaces(&self) -> BTreeSet<&str> {
         self.subnets
             .iter()
@@ -224,7 +289,7 @@ impl Config {
     /// Unix socket used for the local control RPC between `dhxpro` and
     /// `dhxtool`.
     ///
-    /// Defaults to `/run/dhxpro.sock`, independently of the FeOxDB store
+    /// Defaults to `/run/dhxpro.sock`, independently of the `FeOxDB` store
     /// location. Both binaries derive the same path from the same
     /// configuration.
     pub fn control_socket_path(&self) -> PathBuf {
@@ -233,6 +298,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET_PATH))
     }
 
+    /// One-line summary of the validated configuration.
     pub fn summary(&self) -> String {
         let direct = self
             .subnets
@@ -331,7 +397,7 @@ impl Config {
 
         for (left_index, left) in subnets.iter().enumerate() {
             for right in subnets.iter().skip(left_index + 1) {
-                if cidrs_overlap(&left.cidr, &right.cidr) {
+                if cidrs_overlap(left.cidr, right.cidr) {
                     return Err(Error::config(format!(
                         "subnet {:?} ({}) overlaps subnet {:?} ({})",
                         left.id, left.cidr, right.id, right.cidr
@@ -340,51 +406,7 @@ impl Config {
             }
         }
 
-        let mut relays = Vec::with_capacity(raw.relays.len());
-        let mut relay_index = HashMap::new();
-        let mut seen_giaddr: HashMap<Ipv4Addr, String> = HashMap::new();
-        for (position, raw_relay) in raw.relays.into_iter().enumerate() {
-            let giaddr = parse_ipv4(&raw_relay.giaddr)
-                .map_err(|error| Error::config(format!("relays[{position}].giaddr: {error}")))?;
-            let subnet_position =
-                subnet_index
-                    .get(&raw_relay.subnet_id)
-                    .copied()
-                    .ok_or_else(|| {
-                        Error::config(format!(
-                            "relays[{position}].subnet_id references unknown subnet {:?}",
-                            raw_relay.subnet_id
-                        ))
-                    })?;
-            let subnet = &subnets[subnet_position];
-            if subnet.interface.is_some() {
-                return Err(Error::config(format!(
-                    "relays[{position}]: subnet {:?} is directly connected (interface {:?}); \
-                     relay mappings may only target relay-only subnets",
-                    subnet.id, subnet.interface
-                )));
-            }
-            if !subnet.is_usable_host(giaddr) {
-                return Err(Error::config(format!(
-                    "relays[{position}].giaddr {giaddr} is not a usable host address in subnet {:?} ({})",
-                    subnet.id, subnet.cidr
-                )));
-            }
-            // A relay gateway is infrastructure on the remote subnet. Never
-            // put it in the dynamic pool or allow a fixed reservation for it.
-            let relay_subnet_id = subnet.id.clone();
-            if let Some(previous) = seen_giaddr.insert(giaddr, relay_subnet_id.clone()) {
-                return Err(Error::config(format!(
-                    "giaddr {giaddr} is mapped to both subnet {previous:?} and {relay_subnet_id:?}"
-                )));
-            }
-            subnets[subnet_position].exclusions.insert(giaddr);
-            relay_index.insert(giaddr, subnet_position);
-            relays.push(RelayConfig {
-                giaddr,
-                subnet_id: relay_subnet_id,
-            });
-        }
+        let (relays, relay_index) = build_relays(raw.relays, &mut subnets, &subnet_index)?;
 
         for subnet in &subnets {
             if subnet.interface.is_none()
@@ -408,6 +430,67 @@ impl Config {
             relay_index,
         })
     }
+}
+
+/// Validate and assemble the relay mappings.
+///
+/// Relay gateways are also inserted into the target subnet's exclusions so
+/// they can never enter the dynamic pool or a fixed reservation.
+///
+/// # Errors
+///
+/// Returns an error when a mapping references an unknown or directly
+/// connected subnet, reuses a `giaddr`, or names an unusable host address.
+fn build_relays(
+    raw_relays: Vec<RawRelay>,
+    subnets: &mut [SubnetConfig],
+    subnet_index: &HashMap<String, usize>,
+) -> Result<(Vec<RelayConfig>, HashMap<Ipv4Addr, usize>)> {
+    let mut relays = Vec::with_capacity(raw_relays.len());
+    let mut relay_index = HashMap::new();
+    let mut seen_giaddr: HashMap<Ipv4Addr, String> = HashMap::new();
+    for (position, raw_relay) in raw_relays.into_iter().enumerate() {
+        let giaddr = parse_ipv4(&raw_relay.giaddr)
+            .map_err(|error| Error::config(format!("relays[{position}].giaddr: {error}")))?;
+        let subnet_position = subnet_index
+            .get(&raw_relay.subnet_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "relays[{position}].subnet_id references unknown subnet {:?}",
+                    raw_relay.subnet_id
+                ))
+            })?;
+        let subnet = &subnets[subnet_position];
+        if subnet.interface.is_some() {
+            return Err(Error::config(format!(
+                "relays[{position}]: subnet {:?} is directly connected (interface {:?}); \
+                 relay mappings may only target relay-only subnets",
+                subnet.id, subnet.interface
+            )));
+        }
+        if !subnet.is_usable_host(giaddr) {
+            return Err(Error::config(format!(
+                "relays[{position}].giaddr {giaddr} is not a usable host address in subnet {:?} ({})",
+                subnet.id, subnet.cidr
+            )));
+        }
+        // A relay gateway is infrastructure on the remote subnet. Never
+        // put it in the dynamic pool or allow a fixed reservation for it.
+        let relay_subnet_id = subnet.id.clone();
+        if let Some(previous) = seen_giaddr.insert(giaddr, relay_subnet_id.clone()) {
+            return Err(Error::config(format!(
+                "giaddr {giaddr} is mapped to both subnet {previous:?} and {relay_subnet_id:?}"
+            )));
+        }
+        subnets[subnet_position].exclusions.insert(giaddr);
+        relay_index.insert(giaddr, subnet_position);
+        relays.push(RelayConfig {
+            giaddr,
+            subnet_id: relay_subnet_id,
+        });
+    }
+    Ok((relays, relay_index))
 }
 
 fn validate_control_socket(raw: Option<String>) -> Result<Option<PathBuf>> {
@@ -459,11 +542,55 @@ fn validate_storage(raw: &RawStorage) -> Result<StorageConfig> {
 
 fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
     validate_subnet_id(&raw.id)?;
+    let cidr = parse_subnet_cidr(&raw.cidr)?;
+    let server_identifier = validate_server_identifier(&raw.server_identifier, cidr)?;
+    let (range_start, range_end) = validate_dynamic_range(&raw, cidr, server_identifier)?;
+    let (exclusions, configured_exclusions) =
+        collect_exclusions(&raw.exclusions, cidr, server_identifier)?;
+    require_eligible_address(range_start, range_end, &exclusions)?;
+    let routers = validate_routers(&raw.routers, cidr)?;
+    let dns_servers = parse_ipv4_list(&raw.dns_servers, "dns_servers")?;
+    if let Some(domain) = &raw.domain_name {
+        validate_domain_name(domain)?;
+    }
+    validate_subnet_timing(
+        raw.lease_seconds,
+        raw.offer_hold_seconds,
+        raw.decline_hold_seconds,
+    )?;
+    let allocation_strategy = parse_allocation_strategy(&raw.allocation_strategy)?;
+    let interface = validate_interface(raw.interface)?;
 
-    let cidr = parse_cidr(&raw.cidr)?;
+    Ok(SubnetConfig {
+        id: raw.id,
+        interface,
+        cidr,
+        server_identifier,
+        range_start,
+        range_end,
+        exclusions,
+        configured_exclusions,
+        routers,
+        dns_servers,
+        domain_name: raw.domain_name,
+        lease_seconds: raw.lease_seconds,
+        offer_hold_seconds: raw.offer_hold_seconds,
+        decline_hold_seconds: raw.decline_hold_seconds,
+        allocation_strategy,
+    })
+}
+
+/// Parse the CIDR and enforce the prefix and host-bits rules.
+///
+/// # Errors
+///
+/// Returns an error when the value is not a CIDR, the prefix is outside
+/// /8../30, or host bits are set.
+fn parse_subnet_cidr(value: &str) -> Result<Ipv4Net> {
+    let cidr = parse_cidr(value)?;
     if cidr.prefix_len() > 30 {
         return Err(Error::config(format!(
-            "cidr {cidr} is too small for DHCPv4 (prefix must be /8../30)"
+            "cidr {cidr} is too small for `DHCPv4` (prefix must be /8../30)"
         )));
     }
     if cidr.prefix_len() < 8 {
@@ -477,9 +604,18 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             cidr.trunc()
         )));
     }
+    Ok(cidr)
+}
 
-    let server_identifier = parse_ipv4(&raw.server_identifier)
-        .map_err(|error| Error::config(format!("server_identifier: {error}")))?;
+/// Parse and position-check the server identifier inside `cidr`.
+///
+/// # Errors
+///
+/// Returns an error when the address is not inside the CIDR or is the
+/// network or broadcast address.
+fn validate_server_identifier(value: &str, cidr: Ipv4Net) -> Result<Ipv4Addr> {
+    let server_identifier =
+        parse_ipv4(value).map_err(|error| Error::config(format!("server_identifier: {error}")))?;
     let network = cidr.network();
     let broadcast = cidr.broadcast();
     if server_identifier == network || server_identifier == broadcast {
@@ -492,7 +628,22 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             "server_identifier {server_identifier} is outside cidr {cidr}"
         )));
     }
+    Ok(server_identifier)
+}
 
+/// Parse the dynamic range and check it against the CIDR and the server
+/// identifier.
+///
+/// # Errors
+///
+/// Returns an error when the range is empty or reversed, leaves the CIDR,
+/// touches the network or broadcast address, or contains the server
+/// identifier without an explicit exclusion.
+fn validate_dynamic_range(
+    raw: &RawSubnet,
+    cidr: Ipv4Net,
+    server_identifier: Ipv4Addr,
+) -> Result<(Ipv4Addr, Ipv4Addr)> {
     let range_start = parse_ipv4(&raw.range.start)
         .map_err(|error| Error::config(format!("range.start: {error}")))?;
     let range_end =
@@ -502,6 +653,8 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             "range.start {range_start} is greater than range.end {range_end}"
         )));
     }
+    let network = cidr.network();
+    let broadcast = cidr.broadcast();
     for (name, ip) in [("range.start", range_start), ("range.end", range_end)] {
         if !cidr.contains(&ip) {
             return Err(Error::config(format!("{name} {ip} is outside cidr {cidr}")));
@@ -526,10 +679,26 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             )));
         }
     }
+    Ok((range_start, range_end))
+}
 
-    let mut configured_exclusions = Vec::with_capacity(raw.exclusions.len());
+/// Collect and validate the configured exclusions, then add the always
+/// excluded network, broadcast and server addresses.
+///
+/// # Errors
+///
+/// Returns an error when an exclusion is outside the CIDR, is the network or
+/// broadcast address, or is listed twice.
+fn collect_exclusions(
+    values: &[String],
+    cidr: Ipv4Net,
+    server_identifier: Ipv4Addr,
+) -> Result<(BTreeSet<Ipv4Addr>, Vec<Ipv4Addr>)> {
+    let network = cidr.network();
+    let broadcast = cidr.broadcast();
+    let mut configured_exclusions = Vec::with_capacity(values.len());
     let mut exclusions = BTreeSet::new();
-    for (position, value) in raw.exclusions.iter().enumerate() {
+    for (position, value) in values.iter().enumerate() {
         let ip = parse_ipv4(value)
             .map_err(|error| Error::config(format!("exclusions[{position}]: {error}")))?;
         if !cidr.contains(&ip) {
@@ -553,7 +722,19 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
     exclusions.insert(server_identifier);
     exclusions.insert(network);
     exclusions.insert(broadcast);
+    Ok((exclusions, configured_exclusions))
+}
 
+/// Ensure the dynamic range still has at least one allocatable address.
+///
+/// # Errors
+///
+/// Returns an error when every address of the range is excluded.
+fn require_eligible_address(
+    range_start: Ipv4Addr,
+    range_end: Ipv4Addr,
+    exclusions: &BTreeSet<Ipv4Addr>,
+) -> Result<()> {
     let mut eligible = 0u64;
     let mut candidate = range_start;
     loop {
@@ -570,8 +751,16 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             "range {range_start}..={range_end} has no allocatable addresses after exclusions"
         )));
     }
+    Ok(())
+}
 
-    let routers = parse_ipv4_list(&raw.routers, "routers")?;
+/// Parse the router list and check every router against the CIDR.
+///
+/// # Errors
+///
+/// Returns an error when a router is outside the subnet.
+fn validate_routers(values: &[String], cidr: Ipv4Net) -> Result<Vec<Ipv4Addr>> {
+    let routers = parse_ipv4_list(values, "routers")?;
     for router in &routers {
         if !cidr.contains(router) {
             return Err(Error::config(format!(
@@ -579,65 +768,64 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
             )));
         }
     }
-    let dns_servers = parse_ipv4_list(&raw.dns_servers, "dns_servers")?;
-    if let Some(domain) = &raw.domain_name {
-        validate_domain_name(domain)?;
-    }
+    Ok(routers)
+}
 
-    if !(MIN_LEASE_SECONDS..=MAX_LEASE_SECONDS).contains(&raw.lease_seconds) {
+/// Validate the lease-timing fields of one subnet.
+///
+/// # Errors
+///
+/// Returns an error when `lease_seconds` is outside
+/// `MIN_LEASE_SECONDS..=MAX_LEASE_SECONDS` or the hold seconds are out of
+/// range.
+fn validate_subnet_timing(
+    lease_seconds: u32,
+    offer_hold_seconds: u32,
+    decline_hold_seconds: u32,
+) -> Result<()> {
+    if !(MIN_LEASE_SECONDS..=MAX_LEASE_SECONDS).contains(&lease_seconds) {
         return Err(Error::config(format!(
-            "lease_seconds must be in {MIN_LEASE_SECONDS}..={MAX_LEASE_SECONDS}, got {}",
-            raw.lease_seconds
+            "lease_seconds must be in {MIN_LEASE_SECONDS}..={MAX_LEASE_SECONDS}, got {lease_seconds}"
         )));
     }
-    if raw.offer_hold_seconds == 0 || raw.offer_hold_seconds > raw.lease_seconds {
+    if offer_hold_seconds == 0 || offer_hold_seconds > lease_seconds {
         return Err(Error::config(format!(
-            "offer_hold_seconds must be in 1..=lease_seconds ({}), got {}",
-            raw.lease_seconds, raw.offer_hold_seconds
+            "offer_hold_seconds must be in 1..=lease_seconds ({lease_seconds}), got {offer_hold_seconds}"
         )));
     }
-    if raw.decline_hold_seconds == 0 || raw.decline_hold_seconds > MAX_LEASE_SECONDS {
+    if decline_hold_seconds == 0 || decline_hold_seconds > MAX_LEASE_SECONDS {
         return Err(Error::config(format!(
-            "decline_hold_seconds must be in 1..={MAX_LEASE_SECONDS}, got {}",
-            raw.decline_hold_seconds
+            "decline_hold_seconds must be in 1..={MAX_LEASE_SECONDS}, got {decline_hold_seconds}"
         )));
     }
+    Ok(())
+}
 
-    let allocation_strategy = match raw.allocation_strategy.as_str() {
-        "incremental" => AllocationStrategy::Incremental,
-        "random" => AllocationStrategy::Random,
-        other => {
-            return Err(Error::config(format!(
-                "allocation_strategy must be \"incremental\" or \"random\", got {other:?}"
-            )))
-        }
-    };
+/// Map the strategy name to its typed form.
+///
+/// # Errors
+///
+/// Returns an error for any name other than `incremental` or `random`.
+fn parse_allocation_strategy(value: &str) -> Result<AllocationStrategy> {
+    match value {
+        "incremental" => Ok(AllocationStrategy::Incremental),
+        "random" => Ok(AllocationStrategy::Random),
+        other => Err(Error::config(format!(
+            "allocation_strategy must be \"incremental\" or \"random\", got {other:?}"
+        ))),
+    }
+}
 
-    let interface = match raw.interface {
-        Some(name) if name.trim().is_empty() => {
-            return Err(Error::config("interface must not be empty"));
-        }
-        Some(name) => Some(name),
-        None => None,
-    };
-
-    Ok(SubnetConfig {
-        id: raw.id,
-        interface,
-        cidr,
-        server_identifier,
-        range_start,
-        range_end,
-        exclusions,
-        configured_exclusions,
-        routers,
-        dns_servers,
-        domain_name: raw.domain_name,
-        lease_seconds: raw.lease_seconds,
-        offer_hold_seconds: raw.offer_hold_seconds,
-        decline_hold_seconds: raw.decline_hold_seconds,
-        allocation_strategy,
-    })
+/// Validate the optional interface name.
+///
+/// # Errors
+///
+/// Returns an error when the name is present but blank.
+fn validate_interface(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        Some(name) if name.trim().is_empty() => Err(Error::config("interface must not be empty")),
+        other => Ok(other),
+    }
 }
 
 fn validate_subnet_id(id: &str) -> Result<()> {
@@ -710,7 +898,7 @@ fn parse_ipv4_list(values: &[String], field: &str) -> Result<Vec<Ipv4Addr>> {
         .collect()
 }
 
-fn cidrs_overlap(left: &Ipv4Net, right: &Ipv4Net) -> bool {
+fn cidrs_overlap(left: Ipv4Net, right: Ipv4Net) -> bool {
     left.contains(&right.network())
         || left.contains(&right.broadcast())
         || right.contains(&left.network())

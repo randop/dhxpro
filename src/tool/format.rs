@@ -7,8 +7,8 @@ use dhxpro::mac::MacAddr;
 
 /// Render a MAC as lowercase, colon-separated octets: `aa:bb:cc:dd:ee:ff`.
 pub(crate) fn mac(mac: MacAddr) -> String {
-    let [a, b, c, d, e, f] = mac.octets();
-    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
+    let [o0, o1, o2, o3, o4, o5] = mac.octets();
+    format!("{o0:02x}:{o1:02x}:{o2:02x}:{o3:02x}:{o4:02x}:{o5:02x}")
 }
 
 #[cfg(test)]

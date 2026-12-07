@@ -1,6 +1,6 @@
 //! Single-writer state coordinator with a durable redo journal.
 //!
-//! FeOxDB has atomic single-key operations but no multi-key transactions.
+//! `FeOxDB` has atomic single-key operations but no multi-key transactions.
 //! A logical mutation (for example "record an offer, claim the IP and advance
 //! the subnet cursor") is therefore journaled:
 //!
@@ -41,12 +41,19 @@ enum ClockSource {
 /// The clock never moves backwards during one process lifetime. Backward jumps
 /// are clamped to the last observed value, which avoids extending or expiring
 /// bindings based on a bad clock.
+#[derive(Debug)]
 pub struct Clock {
     last: u64,
     source: ClockSource,
 }
 
 impl Clock {
+    /// Creates a clock from the system wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the system clock reads before 2020-01-01 or
+    /// before the Unix epoch.
     pub fn system() -> Result<Self> {
         let now = system_now()?;
         if now < MIN_VALID_TIME {
@@ -69,6 +76,7 @@ impl Clock {
         }
     }
 
+    /// The current timestamp, never moving backwards.
     pub fn now(&mut self) -> u64 {
         if matches!(self.source, ClockSource::System) {
             if let Ok(now) = system_now() {
@@ -95,17 +103,23 @@ fn system_now() -> Result<u64> {
         .map_err(|_| Error::State("system clock is before the Unix epoch".to_string()))
 }
 
+/// Health of the store as seen by the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StoreHealth {
+    /// Mutations are accepted.
     Healthy,
+    /// A journal write failed; mutations are refused until recovery.
     Unhealthy(String),
 }
 
 impl StoreHealth {
+    /// True when mutations are accepted.
     pub fn is_healthy(&self) -> bool {
         matches!(self, StoreHealth::Healthy)
     }
 
+    /// The failure message, or `None` when healthy.
     pub fn message(&self) -> Option<&str> {
         match self {
             StoreHealth::Healthy => None,
@@ -117,17 +131,28 @@ impl StoreHealth {
 /// Fault points used by the crash-boundary tests. The queue is empty in
 /// production, making every check a branch over an empty deque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Fault {
+    /// Fail before the intent is written.
     BeforeIntentWrite,
+    /// Fail when the intent should be flushed.
     FailIntentFlush,
+    /// Fail right after the intent became durable.
     AfterIntentFlush,
+    /// Fail after the `n`th operation was applied.
     AfterApply(usize),
+    /// Fail when the applied state should be flushed.
     FailStateFlush,
+    /// Fail right after the state became durable.
     AfterStateFlush,
+    /// Fail when the retired intent should be flushed.
     FailRetireFlush,
+    /// Fail right after the intent was retired.
     AfterRetire,
 }
 
+/// The single-writer state coordinator owning the store and redo journal.
+#[derive(Debug)]
 pub struct StateCoordinator {
     repo: Repo,
     health: StoreHealth,
@@ -139,6 +164,14 @@ impl StateCoordinator {
     /// Open the store, acquire the exclusive lock and replay pending intents.
     /// Any replay failure aborts startup instead of serving with uncertain
     /// lease ownership.
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be opened, the exclusive lock
+    /// is held, or replaying a pending intent fails.
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     pub fn open(options: &StoreOptions) -> Result<Self> {
         let repo = Repo::open(options)?;
         let mut coordinator = Self {
@@ -153,8 +186,7 @@ impl StateCoordinator {
             .iter()
             .map(|intent| intent.sequence)
             .max()
-            .map(|max| max.saturating_add(1))
-            .unwrap_or(1);
+            .map_or(1, |max| max.saturating_add(1));
         let replayed = coordinator.replay_pending()?;
         if replayed > 0 {
             eprintln!("dhxpro: replayed {replayed} pending storage intent(s) before serving");
@@ -162,23 +194,36 @@ impl StateCoordinator {
         Ok(coordinator)
     }
 
+    /// Opens an in-memory coordinator for tests and read-only tooling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when replaying a pending intent fails.
     pub fn open_memory() -> Result<Self> {
         Self::open(&StoreOptions::memory())
     }
 
+    /// The store path, or `None` for an in-memory store.
     pub fn store_path(&self) -> Option<&std::path::Path> {
         self.repo.path()
     }
 
+    /// The current store health.
     pub fn health(&self) -> &StoreHealth {
         &self.health
     }
 
+    /// True when mutations are accepted.
     pub fn is_healthy(&self) -> bool {
         self.health.is_healthy()
     }
 
     /// Apply one logical mutation through the redo journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store is unhealthy, the mutation is empty,
+    /// or any journal step fails; the coordinator stays unhealthy afterwards.
     pub fn apply(&mut self, ops: Vec<JournalOp>, now: u64) -> Result<()> {
         if let StoreHealth::Unhealthy(message) = &self.health {
             return Err(Error::StorageUnhealthy(message.clone()));
@@ -249,6 +294,11 @@ impl StateCoordinator {
 
     /// Replay every pending intent in sequence order. Returns the number of
     /// intents applied. Idempotent and safe to call repeatedly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read or a replayed
+    /// operation fails.
     pub fn replay_pending(&mut self) -> Result<usize> {
         let intents = self.repo.intents()?;
         let mut applied = 0;
@@ -268,6 +318,14 @@ impl StateCoordinator {
     }
 
     /// Attempt to restore storage health after a transient failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recovery flush or replay fails.
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     pub fn recover_health(&mut self) -> Result<()> {
         if self.is_healthy() {
             return Ok(());
@@ -282,53 +340,107 @@ impl StateCoordinator {
     // Read accessors for allocation and administration
     // ------------------------------------------------------------------
 
+    /// The reservation record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed.
     pub fn reservation(&self, mac: MacAddr) -> Result<Option<ReservationRecord>> {
         self.repo.reservation(mac)
     }
 
+    /// Every reservation record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed.
     pub fn reservations(&self) -> Result<Vec<ReservationRecord>> {
         self.repo.reservations()
     }
 
+    /// The lease record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed.
     pub fn lease(&self, mac: MacAddr) -> Result<Option<LeaseRecord>> {
         self.repo.lease(mac)
     }
 
+    /// Every lease record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed.
     pub fn leases(&self) -> Result<Vec<LeaseRecord>> {
         self.repo.leases()
     }
 
     /// Stream leases in store key order without collecting or sorting them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from `visit` or from the store.
     pub fn for_each_lease(&self, visit: impl FnMut(LeaseRecord) -> Result<()>) -> Result<()> {
         self.repo.for_each_lease(visit)
     }
 
+    /// Creates a fresh lease streaming cursor.
     pub fn lease_scan(&self) -> LeaseScan {
         self.repo.lease_scan()
     }
 
     /// Fetch the next bounded lease page. The caller can drop the state lock
     /// before sending it, keeping DHCP packet handling responsive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store read fails.
     pub fn lease_page(&self, scan: &mut LeaseScan, limit: usize) -> Result<Vec<LeaseRecord>> {
         self.repo.lease_page(scan, limit)
     }
 
+    /// The IP-owner record for `ip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed.
     pub fn owner(&self, ip: Ipv4Addr) -> Result<Option<IpOwner>> {
         self.repo.owner(ip)
     }
 
+    /// Every IP-owner record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed.
     pub fn owners(&self) -> Result<Vec<IpOwner>> {
         self.repo.owners()
     }
 
+    /// The allocator metadata for `subnet_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed.
     pub fn subnet_meta(&self, subnet_id: &str) -> Result<Option<SubnetMeta>> {
         self.repo.subnet_meta(subnet_id)
     }
 
+    /// Flushes the store to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the flush fails.
     pub fn flush(&self) -> Result<()> {
         self.repo.flush()
     }
 
+    /// Runs the store capability probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any probe step fails.
     pub fn verify_capabilities(&self) -> Result<()> {
         self.repo.verify_capabilities()
     }
@@ -336,6 +448,15 @@ impl StateCoordinator {
     /// Validate or initialize the per-subnet allocator metadata. Stale cursors
     /// (for example after a range change) are reset through the journal so the
     /// reset has the same durability guarantees as an allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read or a journal write
+    /// fails.
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     pub fn prepare_subnets(&mut self, config: &Config, now: u64) -> Result<()> {
         for subnet in &config.subnets {
             match self.repo.subnet_meta(&subnet.id)? {
@@ -389,10 +510,30 @@ impl StateCoordinator {
     }
 
     /// Read-only consistency report used by `dhxtool preflight` and operators.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
     pub fn integrity_report(&self, config: &Config, now: u64) -> Result<Vec<String>> {
         let mut problems = Vec::new();
-        let owners = self.repo.owners()?;
-        for owner in &owners {
+        self.integrity_owners(config, now, &mut problems)?;
+        self.integrity_reservations(config, &mut problems)?;
+        self.integrity_leases(now, &mut problems)?;
+        Ok(problems)
+    }
+
+    /// Owner-index side of the consistency report.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    fn integrity_owners(
+        &self,
+        config: &Config,
+        now: u64,
+        problems: &mut Vec<String>,
+    ) -> Result<()> {
+        for owner in &self.repo.owners()? {
             let Some(subnet) = config.subnet(&owner.subnet_id) else {
                 problems.push(format!(
                     "IP owner {} references unknown subnet {:?}",
@@ -445,10 +586,17 @@ impl StateCoordinator {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Reservations are the authority for fixed bindings. Check that each
-        // entry is internally consistent, points at a legal reservation
-        // address and is mirrored by exactly one enabled IP-owner entry.
+    /// Reservation side of the consistency report: every entry must be
+    /// internally consistent, point at a legal reservation address and be
+    /// mirrored by exactly one enabled IP-owner entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    fn integrity_reservations(&self, config: &Config, problems: &mut Vec<String>) -> Result<()> {
         let mut reserved: HashMap<(String, Ipv4Addr), MacAddr> = HashMap::new();
         for record in self.repo.reservations()? {
             for (key, entry) in &record.entries_by_subnet {
@@ -508,7 +656,16 @@ impl StateCoordinator {
                 }
             }
         }
+        Ok(())
+    }
 
+    /// Lease side of the consistency report: every live binding must be
+    /// mirrored by a matching IP-owner entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    fn integrity_leases(&self, now: u64, problems: &mut Vec<String>) -> Result<()> {
         for record in self.repo.leases()? {
             for entry in record.entries_by_subnet.values() {
                 if !entry.blocks_at(now) {
@@ -530,8 +687,7 @@ impl StateCoordinator {
                 }
             }
         }
-
-        Ok(problems)
+        Ok(())
     }
 
     fn check_fault(&mut self, point: Fault) -> Result<()> {
@@ -550,6 +706,7 @@ impl StateCoordinator {
         }
     }
 
+    /// Queues a fault point for the crash-boundary tests.
     #[cfg(test)]
     pub fn inject_fault(&mut self, fault: Fault) {
         self.faults.push_back(fault);
@@ -614,7 +771,7 @@ mod tests {
         let lease = coordinator.lease(mac).unwrap().unwrap();
         assert_eq!(lease.entries_by_subnet["lan"].ip, ip);
         assert!(coordinator.owner(ip).unwrap().is_some());
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
         assert_eq!(coordinator.next_sequence, 2);
     }
 
@@ -690,7 +847,7 @@ mod tests {
             coordinator.lease(mac).unwrap().unwrap().entries_by_subnet["lan"].ip,
             ip
         );
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
     }
 
     #[test]
@@ -708,7 +865,7 @@ mod tests {
         coordinator.recover_health().unwrap();
         assert!(coordinator.lease(mac).unwrap().is_some());
         assert!(coordinator.owner(ip).unwrap().is_some());
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
     }
 
     #[test]
@@ -761,7 +918,7 @@ mod tests {
         let (ops, _) = sample_ops(mac, ip, 1);
         coordinator.inject_fault(Fault::BeforeIntentWrite);
         assert!(coordinator.apply(ops, 100).is_err());
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
         assert!(coordinator.lease(mac).unwrap().is_none());
         coordinator.recover_health().unwrap();
         assert!(coordinator.is_healthy());
@@ -778,7 +935,7 @@ mod tests {
         // Everything is durable and the intent is retired; the caller still
         // must not ACK because the operation reported failure.
         assert!(coordinator.lease(mac).unwrap().is_some());
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
         coordinator.recover_health().unwrap();
         assert!(coordinator.is_healthy());
     }
@@ -794,7 +951,7 @@ mod tests {
 
         let (ops, _) = sample_ops(mac, Ipv4Addr::new(192, 168, 1, 101), 2);
         coordinator.apply(ops, 200).unwrap();
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
     }
 
     #[test]
@@ -867,7 +1024,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.feox");
         let options = StoreOptions {
-            path: Some(path.clone()),
+            path: Some(path),
             file_size_bytes: 8 * 1024 * 1024,
             max_memory_bytes: 8 * 1024 * 1024,
             hash_bits: 12,
@@ -901,7 +1058,7 @@ mod tests {
         let lease = coordinator.lease(mac).unwrap().unwrap();
         assert_eq!(lease.entries_by_subnet["lan"].ip, ip);
         assert!(coordinator.owner(ip).unwrap().is_some());
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
     }
 
     #[test]
@@ -921,10 +1078,10 @@ mod tests {
             let (ops, _) = sample_ops(mac, ip, 1);
             coordinator.inject_fault(Fault::AfterStateFlush);
             assert!(coordinator.apply(ops, 100).is_err());
-            assert!(coordinator.pending_faults() == 0);
+            assert_eq!(coordinator.pending_faults(), 0);
         }
         let coordinator = StateCoordinator::open(&options).unwrap();
-        assert!(coordinator.repo.intents().unwrap().is_empty());
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
         assert!(coordinator.lease(mac).unwrap().is_some());
         assert!(coordinator.owner(ip).unwrap().is_some());
     }

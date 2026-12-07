@@ -49,7 +49,7 @@ impl Fixture {
         let yaml = yaml
             .replacen(
                 "storage:\n",
-                &format!("control_socket: {:?}\nstorage:\n", socket),
+                &format!("control_socket: {socket:?}\nstorage:\n"),
                 1,
             )
             .replacen("/var/lib/dhxpro/state.feox", &format!("{store:?}"), 1)
@@ -106,11 +106,11 @@ fn run(program: &str, args: &[&str]) -> Output {
 
 /// Stand in for a running service: own the store through `DhcpServer` and
 /// serve the real control protocol. Tests cannot bind UDP port 67; the online
-/// reservation stream still exercises its io_uring send/receive path.
+/// reservation stream still exercises its `io_uring` send/receive path.
 fn running_service(fx: &Fixture) -> (Arc<Mutex<DhcpServer>>, ControlServer) {
     let config = Config::load(&fx.config).unwrap();
     let options = StoreOptions::from_config(&config.storage);
-    let server = Arc::new(Mutex::new(DhcpServer::new(config, options).unwrap()));
+    let server = Arc::new(Mutex::new(DhcpServer::new(config, &options).unwrap()));
     let control = ControlServer::start(Arc::clone(&server)).unwrap();
     (server, control)
 }
@@ -463,13 +463,10 @@ fn reservation_mutation_rejects_a_daemon_serving_a_different_store() {
     assert!(stderr.contains("does not match"), "{stderr}");
     assert!(stderr.contains(fx.store.to_str().unwrap()), "{stderr}");
     assert!(stderr.contains(other_store.to_str().unwrap()), "{stderr}");
-    assert!(server
-        .lock()
-        .unwrap()
-        .coordinator()
-        .reservations()
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        server.lock().unwrap().coordinator().reservations().unwrap(),
+        []
+    );
     assert!(!other_store.exists());
 }
 

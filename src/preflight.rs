@@ -1,7 +1,7 @@
 //! Startup readiness checks and target smoke tests.
 //!
-//! `dhxtool preflight` validates configuration, io_uring capabilities, interface
-//! addresses and persistent storage consistency before the DHCP service is
+//! `dhxtool preflight` validates configuration, `io_uring` capabilities,
+//! interface addresses and persistent storage consistency before the DHCP service is
 //! started (the service runs the same checks itself at startup). It never falls back to a different network or storage backend.
 
 use std::collections::BTreeMap;
@@ -14,26 +14,40 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::storage::{Repo, StateCoordinator, StoreOptions};
 
+/// Interface readiness for one directly connected subnet.
 #[derive(Debug, Clone)]
 pub struct InterfaceReport {
+    /// Subnet scope.
     pub subnet_id: String,
+    /// Interface name.
     pub interface: String,
+    /// Configured server identifier.
     pub server_identifier: Ipv4Addr,
+    /// IPv4 addresses found on the interface.
     pub addresses: Vec<Ipv4Addr>,
 }
 
+/// Result of the startup readiness checks.
 #[derive(Debug, Clone)]
 pub struct PreflightReport {
+    /// True when the `io_uring` loopback probe ran.
     pub io_uring_checked: bool,
+    /// Store path that was checked.
     pub storage_path: PathBuf,
+    /// Number of stored reservations.
     pub reservations: usize,
+    /// Number of stored leases.
     pub leases: usize,
+    /// Number of IP-owner entries.
     pub owners: usize,
+    /// Per-interface findings.
     pub interfaces: Vec<InterfaceReport>,
+    /// Everything that makes the target not ready.
     pub problems: Vec<String>,
 }
 
 impl PreflightReport {
+    /// True when no problem was found.
     pub fn is_healthy(&self) -> bool {
         self.problems.is_empty()
     }
@@ -90,15 +104,33 @@ impl fmt::Display for PreflightReport {
     }
 }
 
-/// Run every readiness check. The io_uring loopback probe is mandatory: no
+/// Run every readiness check. The `io_uring` loopback probe is mandatory: no
 /// DHCP traffic is served unless the kernel supports the exact operations
-/// dhxpro uses.
+/// `dhxpro` uses.
+///
+/// # Errors
+///
+/// Returns an error when the `io_uring` probe or a storage check fails.
 pub fn run(config: &Config) -> Result<PreflightReport> {
-    run_inner(config, true)
+    run_inner(config, UringProbe::Run)
 }
 
-fn run_inner(config: &Config, probe_io_uring: bool) -> Result<PreflightReport> {
-    if probe_io_uring {
+/// Whether the mandatory `io_uring` loopback probe runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UringProbe {
+    /// Run the loopback exchange.
+    Run,
+    /// Skip it (used by tests on hosts without a supported kernel).
+    #[cfg(test)]
+    Skip,
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
+)]
+fn run_inner(config: &Config, probe: UringProbe) -> Result<PreflightReport> {
+    if probe == UringProbe::Run {
         crate::net::io_uring_smoke_test().map_err(|error| {
             Error::IoUringUnavailable(format!(
                 "preflight io_uring UDP/IP_PKTINFO probe failed: {error}"
@@ -185,7 +217,7 @@ fn run_inner(config: &Config, probe_io_uring: bool) -> Result<PreflightReport> {
     }
 
     Ok(PreflightReport {
-        io_uring_checked: probe_io_uring,
+        io_uring_checked: probe == UringProbe::Run,
         storage_path: config.storage.path.clone(),
         reservations,
         leases,
@@ -203,22 +235,33 @@ fn unix_now() -> Result<u64> {
 }
 
 /// IPv4 addresses assigned to an interface.
+///
+/// # Errors
+///
+/// Returns an error when the interface list cannot be read.
 pub fn interface_addresses(name: &str) -> Result<Vec<Ipv4Addr>> {
+    let inet_family = libc::sa_family_t::try_from(libc::AF_INET).unwrap_or(0);
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "walking the getifaddrs list is one logical FFI traversal"
+    )]
+    // SAFETY: the whole walk is one libc contract: `getifaddrs` returns a
+    // linked list owned by the caller and released by `freeifaddrs`; every
+    // dereference stays inside that list, and `ifa.ifa_addr` points at a
+    // sockaddr whose family was checked before the sockaddr_in reinterpret.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
+        if libc::getifaddrs(std::ptr::from_mut(&mut head)) != 0 {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
         let mut addresses = Vec::new();
         let mut cursor = head;
         while !cursor.is_null() {
             let ifa = &*cursor;
-            if !ifa.ifa_addr.is_null()
-                && (*ifa.ifa_addr).sa_family == libc::AF_INET as libc::sa_family_t
-            {
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == inet_family {
                 let interface = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
                 if interface == name {
-                    let address = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let address = &*ifa.ifa_addr.cast::<libc::sockaddr_in>().cast_const();
                     addresses.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
                 }
             }
@@ -234,6 +277,8 @@ pub fn interface_addresses(name: &str) -> Result<Vec<Ipv4Addr>> {
 /// Interface index, or `None` when the interface does not exist.
 pub fn interface_index(name: &str) -> Option<u32> {
     let name = CString::new(name).ok()?;
+    // SAFETY: `name` is a valid NUL-terminated C string; `if_nametoindex`
+    // only reads it.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if index == 0 {
         None
@@ -245,6 +290,10 @@ pub fn interface_index(name: &str) -> Option<u32> {
 /// Persistent storage smoke test: write a prefixed key, flush, close, reopen,
 /// verify the value, then remove the probe and flush. Used by
 /// `dhxtool smoke-test` on the target.
+///
+/// # Errors
+///
+/// Returns an error when any probe step fails.
 pub fn storage_smoke_test(options: &StoreOptions) -> Result<()> {
     let key = b"dhxpro:probe:v1:smoke-test";
     let value = b"dhxpro-smoke-v1";
@@ -300,9 +349,10 @@ mod tests {
     #[test]
     fn missing_interface_is_reported() {
         assert!(interface_index("dhxpro-no-such-interface").is_none());
-        assert!(interface_addresses("dhxpro-no-such-interface")
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            interface_addresses("dhxpro-no-such-interface").unwrap(),
+            Vec::<Ipv4Addr>::new()
+        );
     }
 
     #[test]
@@ -310,7 +360,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("state.feox");
         let yaml = format!(
-            r#"
+            r"
 schema_version: 1
 storage:
   path: {}
@@ -333,11 +383,11 @@ subnets:
     offer_hold_seconds: 30
     decline_hold_seconds: 60
     allocation_strategy: incremental
-"#,
+",
             store.display()
         );
         let config = Config::parse_str(&yaml).unwrap();
-        let report = run_inner(&config, false).unwrap();
+        let report = run_inner(&config, UringProbe::Skip).unwrap();
         assert!(report.is_healthy(), "{:?}", report.problems);
         assert_eq!(report.reservations, 0);
         assert_eq!(report.owners, 0);
@@ -354,7 +404,7 @@ subnets:
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("state.feox");
         let yaml = format!(
-            r#"
+            r"
 schema_version: 1
 storage:
   path: {}
@@ -377,11 +427,11 @@ subnets:
     offer_hold_seconds: 30
     decline_hold_seconds: 60
     allocation_strategy: incremental
-"#,
+",
             store.display()
         );
         let config = Config::parse_str(&yaml).unwrap();
-        let report = run_inner(&config, false).unwrap();
+        let report = run_inner(&config, UringProbe::Skip).unwrap();
         assert!(!report.is_healthy());
         assert!(
             report
