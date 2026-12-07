@@ -26,8 +26,11 @@ The project builds two static executables from one crate:
   `RECVMSG`/`SENDMSG`/`TIMEOUT`/`ASYNC_CANCEL` operations, send buffer
   lifetimes, signal-driven shutdown and operation cancellation.
 - `src/dhcp.rs` is a purpose-built DHCPv4 codec. It parses and validates
-  packets and builds OFFER, ACK, NAK and INFORM replies without a DHCP crate
-  dependency. It performs no network I/O.
+  packets and builds OFFER, ACK, NAK and INFORM replies without a DHCP
+  crate dependency. It performs no network I/O. It also classifies
+  network-boot clients by firmware class (iPXE, BIOS, UEFI x64, mirroring
+  the Kea client-classes) and encodes the per-subnet boot file as option 67
+  with `next_server` as the BOOTP `siaddr`.
 - `src/server.rs` implements subnet/relay selection and the DHCP state machine.
 - `src/alloc.rs` applies one eligibility policy to incremental and random
   allocation, reservations, offers, renewals, releases, declines and expiry.

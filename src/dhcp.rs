@@ -54,6 +54,9 @@ pub enum OptionCode {
     Rebinding,
     ClientIdentifier,
     RelayAgentInformation,
+    BootfileName,
+    UserClass,
+    ClientArchitecture,
     Unknown(u8),
 }
 
@@ -77,6 +80,9 @@ impl OptionCode {
             59 => Self::Rebinding,
             61 => Self::ClientIdentifier,
             82 => Self::RelayAgentInformation,
+            67 => Self::BootfileName,
+            77 => Self::UserClass,
+            93 => Self::ClientArchitecture,
             other => Self::Unknown(other),
         }
     }
@@ -100,6 +106,9 @@ impl OptionCode {
             Self::Rebinding => 59,
             Self::ClientIdentifier => 61,
             Self::RelayAgentInformation => 82,
+            Self::BootfileName => 67,
+            Self::UserClass => 77,
+            Self::ClientArchitecture => 93,
             Self::Unknown(code) => code,
         }
     }
@@ -172,6 +181,9 @@ pub enum DhcpOption {
     Rebinding(u32),
     ClientIdentifier(Vec<u8>),
     RelayAgentInformation(Vec<u8>),
+    BootfileName(String),
+    UserClass(Vec<u8>),
+    ClientArchitecture(u16),
     Unknown { code: u8, data: Vec<u8> },
 }
 
@@ -195,6 +207,9 @@ impl DhcpOption {
             Self::Rebinding(_) => OptionCode::Rebinding.as_u8(),
             Self::ClientIdentifier(_) => OptionCode::ClientIdentifier.as_u8(),
             Self::RelayAgentInformation(_) => OptionCode::RelayAgentInformation.as_u8(),
+            Self::BootfileName(_) => OptionCode::BootfileName.as_u8(),
+            Self::UserClass(_) => OptionCode::UserClass.as_u8(),
+            Self::ClientArchitecture(_) => OptionCode::ClientArchitecture.as_u8(),
             Self::Unknown { code, .. } => *code,
         }
     }
@@ -210,7 +225,8 @@ impl DhcpOption {
                     out.extend_from_slice(&address.octets());
                 }
             }
-            Self::Hostname(value) | Self::DomainName(value) | Self::Message(value) => {
+            Self::Hostname(value) | Self::DomainName(value) | Self::Message(value)
+            | Self::BootfileName(value) => {
                 out.extend_from_slice(value.as_bytes());
             }
             Self::AddressLeaseTime(value) | Self::Renewal(value) | Self::Rebinding(value) => {
@@ -223,9 +239,11 @@ impl DhcpOption {
                 }
             }
             Self::MaxMessageSize(value) => out.extend_from_slice(&value.to_be_bytes()),
-            Self::ClientIdentifier(value) | Self::RelayAgentInformation(value) => {
+            Self::ClientIdentifier(value) | Self::RelayAgentInformation(value)
+            | Self::UserClass(value) => {
                 out.extend_from_slice(value);
             }
+            Self::ClientArchitecture(value) => out.extend_from_slice(&value.to_be_bytes()),
             Self::Unknown { data, .. } => out.extend_from_slice(data),
         }
     }
@@ -449,6 +467,12 @@ pub struct ParsedRequest {
     pub max_message_size: Option<u16>,
     pub parameter_request_list: Vec<OptionCode>,
     pub relay_agent: Option<Vec<u8>>,
+    /// Raw wire bytes of option 77 (user class, RFC 3004).
+    pub user_class: Option<Vec<u8>>,
+    /// Option 93 client architecture (RFC 4578) when present.
+    pub client_architecture: Option<u16>,
+    /// Whether the client sent iPXE's proprietary option 175.
+    pub ipxe_marker: bool,
     pub broadcast: bool,
     pub giaddr: Ipv4Addr,
     pub ciaddr: Ipv4Addr,
@@ -464,6 +488,39 @@ impl ParsedRequest {
     pub fn is_relayed(&self) -> bool {
         !self.giaddr.is_unspecified()
     }
+
+    /// Classifies the client for network boot, mirroring the Kea `ipxe`,
+    /// `bios` and `uefi-x64` client-classes.
+    pub fn firmware_class(&self) -> FirmwareClass {
+        let ipxe_user_class = self
+            .user_class
+            .as_deref()
+            .is_some_and(|data| data.windows(b"iPXE".len()).any(|window| window == b"iPXE"));
+        if self.ipxe_marker || ipxe_user_class {
+            return FirmwareClass::Ipxe;
+        }
+        match self.client_architecture {
+            Some(0x0000) => FirmwareClass::Bios,
+            Some(0x0007 | 0x0009) => FirmwareClass::UefiX64,
+            Some(arch) => FirmwareClass::Unsupported(arch),
+            None => FirmwareClass::None,
+        }
+    }
+}
+
+/// Firmware class of a network-boot client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareClass {
+    /// Proprietary iPXE option 175, or an `iPXE` option 77 user class.
+    Ipxe,
+    /// Intel x86PC BIOS, client architecture 0.
+    Bios,
+    /// UEFI x86-64, client architectures 7 (EFI BC) or 9.
+    UefiX64,
+    /// PXE client with an architecture no boot file is configured for.
+    Unsupported(u16),
+    /// Not a PXE client: no option 93 and no iPXE marker.
+    None,
 }
 
 fn read_u16(bytes: &[u8]) -> u16 {
@@ -513,7 +570,7 @@ fn decode_options(bytes: &[u8]) -> Result<Options> {
                 "DHCP option 52 (option overload) is not supported".to_string(),
             ));
         }
-        if matches!(code, 50 | 53 | 54 | 57 | 61) {
+        if matches!(code, 50 | 53 | 54 | 57 | 61 | 67 | 77 | 93) {
             if seen_critical[usize::from(code)] {
                 return Err(Error::protocol(format!(
                     "DHCP option {code} appears more than once"
@@ -603,6 +660,12 @@ fn decode_option(code: u8, value: &[u8]) -> Result<DhcpOption> {
             DhcpOption::ClientIdentifier(value.to_vec())
         }
         82 => DhcpOption::RelayAgentInformation(value.to_vec()),
+        67 => DhcpOption::BootfileName(decode_text(value)),
+        77 => DhcpOption::UserClass(value.to_vec()),
+        93 => {
+            fixed(2)?;
+            DhcpOption::ClientArchitecture(read_u16(value))
+        }
         other => DhcpOption::Unknown {
             code: other,
             data: value.to_vec(),
@@ -709,6 +772,19 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest> {
         _ => None,
     };
 
+    let user_class = match message.options.get(OptionCode::UserClass) {
+        Some(DhcpOption::UserClass(value)) => Some(value.clone()),
+        _ => None,
+    };
+
+    let client_architecture = match message.options.get(OptionCode::ClientArchitecture) {
+        Some(DhcpOption::ClientArchitecture(arch)) => Some(*arch),
+        Some(_) => return Err(Error::protocol("option 93 has the wrong wire type")),
+        None => None,
+    };
+
+    let ipxe_marker = message.options.get(OptionCode::Unknown(175)).is_some();
+
     Ok(ParsedRequest {
         mac,
         client_id,
@@ -718,6 +794,9 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest> {
         max_message_size,
         parameter_request_list,
         relay_agent,
+        user_class,
+        client_architecture,
+        ipxe_marker,
         broadcast: message.broadcast(),
         giaddr: message.giaddr,
         ciaddr: message.ciaddr,
@@ -833,10 +912,36 @@ fn build_reply(
         }
     }
 
+    // Network boot: select the per-subnet boot file by firmware class, the
+    // same way the Kea `ipxe`, `bios` and `uefi-x64` client-classes do.
+    if matches!(kind, MessageType::Offer | MessageType::Ack) {
+        let boot = subnet.boot.as_ref().and_then(|boot| {
+            let (boot_file, next_server) = match request.firmware_class() {
+                FirmwareClass::Ipxe => (boot.ipxe_script.as_str(), None),
+                FirmwareClass::Bios => (boot.bios.boot_file.as_str(), boot.bios.next_server),
+                FirmwareClass::UefiX64 => (
+                    boot.uefi_x64.boot_file.as_str(),
+                    boot.uefi_x64.next_server,
+                ),
+                FirmwareClass::Unsupported(_) | FirmwareClass::None => return None,
+            };
+            Some((boot_file, next_server))
+        });
+        if let Some((boot_file, next_server)) = boot {
+            reply
+                .opts_mut()
+                .insert(DhcpOption::BootfileName(boot_file.to_string()));
+            if let Some(next_server) = next_server {
+                reply.siaddr = next_server;
+            }
+        }
+    }
+
     // Optional options are dropped, least important first, when a client
     // advertises a small maximum message size (option 57). Required options
     // and the mandatory 300-octet padding are never removed.
     let mut removable = vec![
+        OptionCode::BootfileName,
         OptionCode::DomainName,
         OptionCode::Renewal,
         OptionCode::Rebinding,
@@ -881,6 +986,125 @@ pub fn message_type_name(kind: MessageType) -> &'static str {
         MessageType::Inform => "INFORM",
         MessageType::ForceRenew => "FORCERENEW",
         MessageType::Unknown(_) => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::test_support::{base, encode};
+    use super::*;
+    use crate::config::Config;
+
+    const BOOT_YAML: &str = "\
+schema_version: 1
+storage:
+  path: /tmp/dhxpro-boot-test.feox
+  file_size_mib: 4
+  max_memory_mib: 4
+  hash_bits: 8
+authoritative: true
+subnets:
+  - id: lan
+    interface: eth0
+    cidr: 192.168.1.0/24
+    server_identifier: 192.168.1.1
+    range:
+      start: 192.168.1.100
+      end: 192.168.1.200
+    boot:
+      ipxe_script: http://ipxe.example/boot.ipxe
+      bios:
+        next_server: 10.0.0.1
+        boot_file: undionly.kpxe
+      uefi_x64:
+        next_server: 10.0.0.1
+        boot_file: ipxe.efi
+    lease_seconds: 3600
+    offer_hold_seconds: 60
+    decline_hold_seconds: 3600
+    allocation_strategy: incremental
+";
+
+    fn parsed(configure: impl FnOnce(&mut Message)) -> ParsedRequest {
+        let mut message = base(MessageType::Discover);
+        configure(&mut message);
+        parse_request(&encode(&message)).expect("test packet must parse")
+    }
+
+    fn boot_subnet() -> SubnetConfig {
+        Config::parse_str(BOOT_YAML)
+            .expect("boot test config must validate")
+            .subnet("lan")
+            .expect("lan subnet must exist")
+            .clone()
+    }
+
+    #[test]
+    fn firmware_class_detection() {
+        let request = parsed(|_| {});
+        assert_eq!(request.firmware_class(), FirmwareClass::None);
+
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::ClientArchitecture(0)));
+        assert_eq!(request.firmware_class(), FirmwareClass::Bios);
+
+        for arch in [0x0007u16, 0x0009] {
+            let request = parsed(|m| m.opts_mut().insert(DhcpOption::ClientArchitecture(arch)));
+            assert_eq!(request.firmware_class(), FirmwareClass::UefiX64);
+        }
+
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::ClientArchitecture(0x0002)));
+        assert_eq!(request.firmware_class(), FirmwareClass::Unsupported(0x0002));
+
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::UserClass(b"\x04iPXE".to_vec())));
+        assert_eq!(request.firmware_class(), FirmwareClass::Ipxe);
+
+        // option 175 wins over any client architecture
+        let request = parsed(|m| {
+            m.opts_mut().insert(DhcpOption::ClientArchitecture(0x0007));
+            m.opts_mut()
+                .insert(DhcpOption::Unknown { code: 175, data: vec![0xb0, 0x01] });
+        });
+        assert_eq!(request.firmware_class(), FirmwareClass::Ipxe);
+    }
+
+    #[test]
+    fn boot_files_are_served_by_firmware_class() {
+        let subnet = boot_subnet();
+        let offered = Ipv4Addr::new(192, 168, 1, 100);
+
+        // BIOS: undionly.kpxe via next-server siaddr
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::ClientArchitecture(0)));
+        let reply = Message::decode(&build_offer(&request, &subnet, offered).unwrap()).unwrap();
+        assert_eq!(reply.siaddr(), Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(
+            reply.opts().get(OptionCode::BootfileName),
+            Some(&DhcpOption::BootfileName("undionly.kpxe".to_string()))
+        );
+
+        // UEFI x64: ipxe.efi via next-server siaddr (on ACK as well)
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::ClientArchitecture(0x0007)));
+        let reply =
+            Message::decode(&build_ack(&request, &subnet, offered, true).unwrap()).unwrap();
+        assert_eq!(reply.siaddr(), Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(
+            reply.opts().get(OptionCode::BootfileName),
+            Some(&DhcpOption::BootfileName("ipxe.efi".to_string()))
+        );
+
+        // native iPXE: HTTP script as option 67, siaddr left unspecified
+        let request = parsed(|m| m.opts_mut().insert(DhcpOption::UserClass(b"\x04iPXE".to_vec())));
+        let reply = Message::decode(&build_offer(&request, &subnet, offered).unwrap()).unwrap();
+        assert_eq!(reply.siaddr(), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            reply.opts().get(OptionCode::BootfileName),
+            Some(&DhcpOption::BootfileName("http://ipxe.example/boot.ipxe".to_string()))
+        );
+
+        // plain client: no boot options
+        let request = parsed(|_| {});
+        let reply = Message::decode(&build_offer(&request, &subnet, offered).unwrap()).unwrap();
+        assert_eq!(reply.siaddr(), Ipv4Addr::UNSPECIFIED);
+        assert!(reply.opts().get(OptionCode::BootfileName).is_none());
     }
 }
 

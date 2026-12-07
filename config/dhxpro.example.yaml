@@ -29,6 +29,19 @@ subnets:
     offer_hold_seconds: 60
     decline_hold_seconds: 3600
     allocation_strategy: incremental
+    # Optional PXE/iPXE network boot, modeled on Kea client-classes: native
+    # iPXE clients (option 175 or an "iPXE" option 77 user class) receive
+    # the HTTP script; BIOS and UEFI x64 clients receive a chainload image
+    # with next-server as the siaddr. Clients without PXE markers are
+    # unaffected.
+    boot:
+      ipxe_script: http://ipxe.example/boot.ipxe
+      bios:
+        next_server: 10.0.0.1
+        boot_file: undionly.kpxe
+      uefi_x64:
+        next_server: 10.0.0.1
+        boot_file: ipxe.efi
   - id: guest
     cidr: 10.20.0.0/24
     server_identifier: 10.20.0.1

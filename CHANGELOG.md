@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-07
+
+### Added
+- Added optional per-subnet network boot (`boot`) configuration with iPXE and
+  UEFI support, modeled on the Kea `ipxe`, `bios` and `uefi-x64`
+  client-classes. Native iPXE clients (proprietary option 175, or an `iPXE`
+  user class in option 77) receive the configured HTTP(S) script in DHCP
+  option 67; BIOS clients (client architecture 0) and UEFI x64 clients
+  (architectures 7 and 9) receive their chainload image in option 67 with
+  `next_server` encoded as the BOOTP `siaddr`. Clients without PXE markers
+  receive no boot options.
+- Added DHCP codec support for options 67 (bootfile name), 77 (user class)
+  and 93 (client architecture), plus a `firmware_class` request classifier.
+
+### Changed
+- `Config::details` and the example configuration now describe per-subnet
+  boot files.
+
 ## [0.1.3] - 2026-12-07
 
 ### Added
