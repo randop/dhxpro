@@ -84,18 +84,18 @@ dhxpro builds as a static ARM musl executable, runs on the Luckfox firmware, use
 
 ## Milestones
 
-Host verification snapshot (2026-12-05):
+Host verification snapshot (2026-12-07):
 
-- `cargo test`: 180 passed, 0 failed.
+- `cargo test`: 199 passed, 0 failed.
 - `cargo clippy --all-targets -- -D warnings`: clean.
 - DHCPv4 codec is implemented in-tree with no DHCP-crate dependency.
 - `scripts/check-io-uring-abi.sh`: ARMv7 io_uring ABI layout check passed.
 - `scripts/arm-release.sh` + `scripts/check-static-arm.sh`: static `ELF32`
-  ARM binaries (`dhxpro` 1,076,024 bytes, `dhxtool` 1,026,880 bytes) stripped,
+  ARM binaries (`dhxpro` 1,088,312 bytes, `dhxtool` 1,047,360 bytes) stripped,
   no `INTERP` or `NEEDED` entries.
 - ARM `cargo test --no-run --target armv7-unknown-linux-musleabihf`: passed.
-- Host CLI lifecycle (`config-check`, `preflight`, `smoke-test`, reservation add/list/update/disable/enable/remove): passed.
-- Online reservation management and `status` through the running service's Unix-socket control channel: passed (including a black-box test where a child `dhxtool` changes an in-process service's state).
+- Host CLI lifecycle (`config-check`, `preflight`, `smoke-test`, reservation add/list/update/disable/enable/remove, `lease list`): passed.
+- Online reservation management, lease listing and `status` through the running service's Unix-socket control channel: passed (including black-box tests that run a child `dhxtool` against an in-process service).
 - `validator/` pnpm DHCPv4 end-to-end suite in an isolated network namespace: 11/11 passed (direct/relayed DORA, both allocation strategies, reservations, NAK, RELEASE, DECLINE quarantine, INFORM, renewal, option 82, per-subnet state for one MAC, restart persistence).
 - Target hardware, power-loss durability and target RSS have not been run because this host lacks target hardware.
 
@@ -748,7 +748,7 @@ Verify that the exact Luckfox Buildroot kernel permits required io_uring network
 ### RAN-186 — Add a service-owned control channel for online administration
 
 - Status: Done
-- Verification: 180 host tests pass, including control framing, stale/live socket handling, socket permissions, remote validation, health status and a black-box test that runs `dhxtool` against an in-process control server. Target-hardware verification is covered by the remaining M1/RAN-185 work.
+- Verification: 199 host tests pass, including control framing, stale/live socket handling, socket permissions, remote validation, health status, reservation management and paged lease streaming, plus black-box tests that run `dhxtool` against an in-process control server. Target-hardware verification is covered by the remaining M1/RAN-185 work.
 - Priority: High
 
 #### Goal

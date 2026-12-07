@@ -14,11 +14,11 @@ The project builds two static executables from one crate:
 - `dhxpro` is the DHCP service. It takes only `--config` and has no
   subcommands. While it runs it serves a local management RPC on a Unix
   domain socket; the control channel is not a command-line surface.
-- `dhxtool` is the administration CLI: reservation management, runtime
-  status, configuration checks, readiness probes, smoke tests and small
-  utilities. Reservation commands use the running service's control socket
-  when it is available and otherwise work offline while the service is
-  stopped.
+- `dhxtool` is the administration CLI: reservation management, lease
+  inspection, runtime status, configuration checks, readiness probes, smoke
+  tests and small utilities. Reservation commands use the running service's
+  control socket when it is available and otherwise work offline while the
+  service is stopped.
 
 ## Architecture
 
@@ -43,12 +43,13 @@ The project builds two static executables from one crate:
   offline `dhxtool` path and the service's tests.
 - `src/control.rs` is the local Unix-socket RPC between `dhxpro` and
   `dhxtool`. It uses length-prefixed postcard frames, applies mutations under
-  the same server state lock the io_uring loop uses, and streams reservation
-  snapshots after releasing that lock.
-- `src/uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations
-  used by the reservation-list control stream.
-- `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
-  error reporting), `reservation.rs` and `utility.rs`.
+  the same server state lock the io_uring loop uses, streams reservation
+  snapshots after releasing that lock, and streams lease pages without sorting.
+- `src/uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations used by
+  the record-list control streams.
+- `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and error
+  reporting), `reservation.rs`, `lease.rs`, `listing.rs` (shared incremental
+  output and cancellation) and `utility.rs`.
 
 `dhxtool preflight` and `dhxtool smoke-test` create an io_uring instance,
 verify `RECVMSG`, `SENDMSG`, `RECV`, `SEND`, `TIMEOUT`, `ASYNC_CANCEL` and
@@ -96,18 +97,18 @@ with the holder's PID (read from the lock file) and a reminder to stop the
 service first.
 
 The service remains the only process that writes the store. While it runs,
-`dhxtool reservation` and `dhxtool status` connect to the service-owned Unix
-socket instead of opening FeOxDB. `dhxpro` handles those requests on a
-dedicated control thread and locks the in-process `DhcpServer` while a request
-runs, so DHCP packet handling and reservation changes never observe partially
-applied state. The single-writer coordinator, durable redo journal and
-exclusive store lock are unchanged. The io_uring event loop never holds the
-state lock while waiting for completions, so management stays responsive
-between packets.
+`dhxtool reservation`, `dhxtool lease` and `dhxtool status` connect to the
+service-owned Unix socket instead of opening FeOxDB. `dhxpro` handles those
+requests on a dedicated control thread and locks the in-process `DhcpServer`
+while a request runs, so DHCP packet handling and reservation changes never
+observe partially applied state. The single-writer coordinator, durable redo
+journal and exclusive store lock are unchanged. The io_uring event loop never
+holds the state lock while waiting for completions, so management stays
+responsive between packets.
 
 The control listener, handshake and small management RPCs use
-`std::os::unix::net` streams on the dedicated control thread. Reservation
-listing uses `io_uring` `RECV`/`SEND` operations on both `dhxpro` and
+`std::os::unix::net` streams on the dedicated control thread. Reservation and
+lease listing use `io_uring` `RECV`/`SEND` operations on both `dhxpro` and
 `dhxtool`; the rest of the DHCP io_uring event loop remains independent. Each
 stream operation has a short ring timeout so daemon shutdown and client
 cancellation can cancel and reap outstanding socket operations. The wire
@@ -120,13 +121,15 @@ together to use protocol v1. The protocol version remains 1 unless the user
 explicitly commands a change; feature work does not bump it. Frames are capped
 at 1 MiB, and the daemon allows
 about five seconds to receive each complete request. Reservation listings
-stream a snapshot sorted by MAC, with large records split across frames. The
-state lock is released before streaming begins. `dhxtool` decodes and renders
-records incrementally rather than collecting the complete response. Ctrl+C or
-SIGTERM cancels the client-side read and closes the socket; process termination
-also closes the socket, causing the daemon to stop its pending send. The daemon
-checks its shutdown flag during the stream and cancels pending ring operations
-before releasing their buffers.
+stream a consistent snapshot sorted by MAC. Lease listings do not sort and are
+not a point-in-time snapshot: the daemon fetches bounded pages in store key
+order, releases the state lock, sends each page, and repeats. Large records are
+split across frames. `dhxtool` decodes and renders records incrementally rather
+than collecting the complete response. Ctrl+C or SIGTERM cancels the
+client-side read and closes the socket; process termination also closes the
+socket, causing the daemon to stop its pending send. The daemon checks its
+shutdown flag during the stream and cancels pending ring operations before
+releasing their buffers.
 
 The socket defaults to `/run/dhxpro.sock` and has mode `0600`. The daemon
 also checks that each connecting peer has the same effective UID before reading
@@ -174,8 +177,8 @@ part of this build.
 
 ## Target compatibility
 
-The static ARMv7-A release builds two binaries: `dhxpro` at **1,076,024
-bytes** and `dhxtool` at **1,026,880 bytes**, both stripped `ELF32` ARM EABI5,
+The static ARMv7-A release builds two binaries: `dhxpro` at **1,088,312
+bytes** and `dhxtool` at **1,047,360 bytes**, both stripped `ELF32` ARM EABI5,
 statically linked, with no interpreter or `NEEDED` entries. Each statically
 links FeOxDB and io_uring.
 
@@ -328,13 +331,15 @@ subnet CIDR and must not be the server identifier, a relay gateway, an
 exclusion, another reservation or a live dynamic lease. Disabled reservations
 remain stored but do not claim their address and are never allocated.
 
-Reservation listing now streams records over Unix sockets using io_uring. The client can cancel a stream, and dhxtool renders records incrementally for online and offline backends.
+Reservation and lease listings stream records over Unix sockets using
+io_uring. The client can cancel a stream, and `dhxtool` renders records
+incrementally for online and offline backends.
 
 |Layer / File(s)|Summary|
 |:---|:---|
-|**io_uring transport and requirements** <br> `src/control_uring.rs`, `src/lib.rs`, `src/net.rs`, `ARCHITECTURE.md`|Adds cancellable socket I/O with RECV, SEND, TIMEOUT, and ASYNC_CANCEL support checks. Updates the architecture description of the stream and kernel requirements.|
-|**Control protocol streaming** <br> `src/error.rs`, `src/control.rs`, `tests/cli.rs`|Adds server-side frame sending and a callback-based client stream. Handles cancellation, frame validation, remote errors, and premature closure. Adds a cancellation test and updates the CLI test description.|
-|**Incremental listing output** <br> `src/tool/reservation.rs`, `src/tool/main.rs`, `Cargo.toml`|Online and offline backends pass records to a visitor. The CLI writes and flushes rows incrementally, prints `no reservations` for an empty listing, and maps cancellation to exit code 130. The package version changes to `0.1.2`.|
+|**io_uring transport and requirements** <br> `src/uring.rs`, `src/net.rs`, `ARCHITECTURE.md`|Adds cancellable socket I/O with `RECV`, `SEND`, `TIMEOUT` and `ASYNC_CANCEL` support checks. Updates the architecture description of the streams and kernel requirements.|
+|**Control protocol streaming** <br> `src/error.rs`, `src/control.rs`, `tests/cli.rs`|Adds server-side frame sending and callback-based client streams for reservations and leases. Reservation snapshots are sorted; lease pages stream in store key order without sorting. Handles cancellation, frame validation, remote errors and premature closure. Covers both record kinds with cancellation, multi-frame and multi-page tests.|
+|**Incremental listing output** <br> `src/tool/reservation.rs`, `src/tool/lease.rs`, `src/tool/listing.rs`, `src/tool/main.rs`, `Cargo.toml`|Online and offline backends pass records to a shared incremental renderer. The CLI writes and flushes rows as they arrive, prints `no reservations` or `no leases` for an empty listing, and maps cancellation to exit code 130. Lease listing streams bounded pages without sorting. The package version changes to `0.1.3`.|
 
 ### Sequence Diagram(s)
 
@@ -344,11 +349,35 @@ sequenceDiagram
   participant ControlClient
   participant ControlSocketUring
   participant Daemon
-  dhxtool->>ControlClient: Request reservation stream
-  ControlClient->>ControlSocketUring: Receive reservation frames
+  dhxtool->>ControlClient: Request reservation or lease stream
+  ControlClient->>ControlSocketUring: Receive record frames
   Daemon->>ControlSocketUring: Send chunks and end marker
   ControlClient->>dhxtool: Deliver each complete record
 ```
+
+## Leases
+
+`dhxtool lease list` is read-only: leases are created, renewed, released and
+expired by the DHCP state machine, never by the tool. The command uses the
+running service's control socket when available and otherwise opens the store
+with the same exclusive lock as the other offline commands. Both paths stream
+records in bounded pages in store key order and render one row per subnet entry.
+
+Leases are not sorted and the listing is not a point-in-time snapshot. Online,
+the daemon fetches one page under the state lock, releases it, sends the page,
+and then fetches the next page. The offline path performs the same bounded scan
+while holding the store lock. This keeps time-to-first-row and peak memory low
+even when the store contains many leases.
+
+```sh
+dhxtool --config /etc/dhxpro.yaml lease list
+```
+
+The columns are MAC, subnet, IP, lease state (`offered`, `active` or
+`declined`), the time at which that entry stops blocking the address, hostname
+and last update time. State is shown exactly as stored; the periodic
+maintenance scan removes entries once their offer, lease or quarantine window
+expires.
 
 ## Recovery and backup
 
@@ -368,18 +397,19 @@ sequenceDiagram
 
 ## Test status
 
-Host validation currently covers 180 tests: 151 library unit tests (raw DHCP
+Host validation currently covers 199 tests: 162 library unit tests (raw DHCP
 wire validation, the in-tree DHCP codec, DHCP state machine, relay routing,
-allocation, reservations, quarantine restoration, journal crash boundaries,
-replay, storage locking, configuration validation, control framing, stale/live
-socket handling, control-server reservation management, io_uring
-loopback/cancellation and preflight), 17 unit tests inside the two binaries
-(argument parsing, the service-only contract, listing format, lock-contention
-messages, status rendering) and 12 black-box tests in `tests/cli.rs` that run
+allocation, reservations, lease listing and paged streaming, quarantine
+restoration, journal crash boundaries, replay, storage locking, configuration
+validation, control framing, stale/live socket handling, control-server
+reservation management and lease streaming, io_uring loopback/cancellation and
+preflight), 23 unit tests inside the two binaries (argument parsing, the
+service-only contract, reservation and lease listing formats, lock-contention
+messages, status rendering) and 14 black-box tests in `tests/cli.rs` that run
 both executables against a temporary store (reservation lifecycle across
-separate processes, online management through a control server, validation
-failures, lock contention, stale-socket fallback, config-check, smoke-test,
-`status`, `mac`, help and version output).
+separate processes, online management through a control server, offline and
+online lease listing, validation failures, lock contention, stale-socket
+fallback, config-check, smoke-test, `status`, `mac`, help and version output).
 `cargo clippy --all-targets -- -D warnings` is clean.
 
 The `validator/` package adds a pnpm-driven DHCPv4 end-to-end suite that boots

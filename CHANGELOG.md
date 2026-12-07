@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-07
+
+### Added
+- Added `dhxtool lease list` for read-only inspection of stored DHCP leases. It streams bounded pages from the running service's control socket and falls back to exclusive store access when `dhxpro` is stopped.
+- Added lease listing to the control protocol with `ListLeases`, `LeaseChunk` and `LeasesEnd`, including incremental multi-frame record streaming and cancellation. Existing request and response variants keep their postcard discriminants.
+- Added a shared listing renderer for `reservation list` and `lease list` with lazy headers, empty-listing messages, nonblocking stdout and `SIGINT`/`SIGTERM` cancellation.
+- Added unit and black-box tests for online and offline lease listing, multi-frame and multi-page records, cancellation, output formatting and help output.
+
+### Changed
+- Lease listings are no longer sorted or collected as a full snapshot. The daemon fetches small pages in store key order, releases the state lock, and sends each page immediately; the offline path uses the same bounded scan. This lowers time-to-first-row and peak memory.
+- Reservation and lease listings now share the daemon-side frame streaming and client-side record-stream implementation.
+- Updated architecture documentation for lease inspection and the shared listing transport. The control protocol version remains `1`.
+
 ## [0.1.2] - 2026-12-07
 
 ### Added

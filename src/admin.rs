@@ -1,10 +1,14 @@
-//! MAC reservation administration.
+//! MAC reservation administration and lease inspection.
 //!
 //! This is the domain logic behind `dhxtool reservation`. The running `dhxpro`
 //! service calls it through its control channel; `dhxtool` calls it directly
 //! when the service is stopped. All mutations use the same durable redo journal
 //! as the DHCP server. The offline path acquires the exclusive store lock, so
 //! it only runs while no service owns the store.
+//!
+//! Leases are written only by the DHCP state machine. `dhxtool` streams them
+//! directly from the storage coordinator in bounded pages, without sorting or
+//! buffering the complete listing.
 
 use std::net::Ipv4Addr;
 
@@ -272,7 +276,7 @@ pub fn remove(
 }
 
 /// All reservation records, sorted by MAC for stable CLI output.
-pub fn list(coordinator: &StateCoordinator) -> Result<Vec<ReservationRecord>> {
+pub fn list_reservations(coordinator: &StateCoordinator) -> Result<Vec<ReservationRecord>> {
     let mut records = coordinator.reservations()?;
     records.sort_by_key(|record| record.mac);
     Ok(records)
@@ -401,7 +405,7 @@ mod tests {
             now,
         )
         .unwrap();
-        let records = list(&coordinator).unwrap();
+        let records = list_reservations(&coordinator).unwrap();
         assert_eq!(records.len(), 1);
         let entry = &records[0].entries_by_subnet["lan"];
         assert_eq!(entry.ip, ip);

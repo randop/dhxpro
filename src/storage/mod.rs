@@ -7,7 +7,7 @@ mod coordinator;
 mod repo;
 
 pub use coordinator::{Clock, StateCoordinator, StoreHealth, MIN_VALID_TIME};
-pub use repo::{Repo, StoreLock, StoreOptions};
+pub use repo::{LeaseScan, Repo, StoreLock, StoreOptions, LEASE_SCAN_PAGE};
 
 #[cfg(test)]
 pub use coordinator::Fault;
