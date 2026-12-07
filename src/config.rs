@@ -180,7 +180,7 @@ impl Config {
     }
 
     pub fn parse_str(text: &str) -> Result<Self> {
-        let raw: RawConfig = serde_yaml::from_str(text).map_err(|source| Error::ConfigParse {
+        let raw: RawConfig = yaml_serde::from_str(text).map_err(|source| Error::ConfigParse {
             path: PathBuf::from("<memory>"),
             source,
         })?;
