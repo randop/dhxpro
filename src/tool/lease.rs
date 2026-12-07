@@ -96,6 +96,16 @@ fn listing_header() -> String {
 }
 
 fn format_listing_row(record: &LeaseRecord, subnet_id: &str, entry: &LeaseEntry) -> String {
+    let hostname = entry.hostname.as_deref().unwrap_or("-");
+    let mut escaped_hostname = String::with_capacity(hostname.len());
+    for ch in hostname.chars() {
+        if ch.is_control() {
+            escaped_hostname.extend(ch.escape_debug());
+        } else {
+            escaped_hostname.push(ch);
+        }
+    }
+
     let mut row = String::new();
     let _ = write!(
         row,
@@ -105,7 +115,7 @@ fn format_listing_row(record: &LeaseRecord, subnet_id: &str, entry: &LeaseEntry)
         entry.ip,
         lease_state_name(entry.state),
         entry.blocking_until(),
-        entry.hostname.as_deref().unwrap_or("-"),
+        escaped_hostname,
         entry.updated_at
     );
     row
@@ -285,6 +295,24 @@ mod tests {
             ]
         );
         assert!(!listing.ends_with('\n'));
+    }
+
+    #[test]
+    fn listing_escapes_hostname_control_characters() {
+        let listing = format_listing(&[record(
+            "aabbccddee01",
+            vec![entry(
+                "lan",
+                [192, 168, 1, 111],
+                LeaseState::Active,
+                Some("café\n\r\t\0\x1b\x7f\u{85}"),
+                4600,
+            )],
+        )]);
+
+        let (_, row) = listing.split_once('\n').unwrap();
+        assert!(!row.chars().any(char::is_control));
+        assert!(row.contains(r"café\n\r\t\0\u{1b}\u{7f}\u{85}"));
     }
 
     #[test]
