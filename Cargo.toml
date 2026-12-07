@@ -19,7 +19,7 @@ path = "src/main.rs"
 # Administration: reservations, status, config-check, preflight, smoke-test.
 [[bin]]
 name = "dhxtool"
-path = "src/bin/dhxtool/main.rs"
+path = "src/tool/main.rs"
 
 [dependencies]
 # Pin feoxdb 0.6.0 with jemalloc off. In this release `io_uring`, `persistent`,

@@ -45,7 +45,7 @@ The project builds two static executables from one crate:
   `dhxtool`. It uses a length-prefixed postcard frame and dispatches each
   request to `src/admin.rs` while holding the same server state lock the
   io_uring loop uses.
-- `src/bin/dhxtool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
+- `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
   error reporting), `reservation.rs` and `utility.rs`.
 
 `dhxtool preflight` and `dhxtool smoke-test` create an io_uring instance,
