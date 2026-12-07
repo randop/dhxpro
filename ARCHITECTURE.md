@@ -42,15 +42,17 @@ The project builds two static executables from one crate:
   durable journaled mutations). It is shared by the control channel, the
   offline `dhxtool` path and the service's tests.
 - `src/control.rs` is the local Unix-socket RPC between `dhxpro` and
-  `dhxtool`. It uses a length-prefixed postcard frame and dispatches each
-  request to `src/admin.rs` while holding the same server state lock the
-  io_uring loop uses.
+  `dhxtool`. It uses length-prefixed postcard frames, applies mutations under
+  the same server state lock the io_uring loop uses, and streams reservation
+  snapshots after releasing that lock.
+- `src/control_uring.rs` owns cancellable `io_uring` `RECV`/`SEND` operations
+  used by the reservation-list control stream.
 - `src/tool/` is the `dhxtool` CLI: `main.rs` (argument parsing and
   error reporting), `reservation.rs` and `utility.rs`.
 
 `dhxtool preflight` and `dhxtool smoke-test` create an io_uring instance,
-verify `RECVMSG`, `SENDMSG`, `TIMEOUT`, `ASYNC_CANCEL` and `IP_PKTINFO`, and
-perform a loopback exchange. `dhxpro` runs the same probe at startup, before
+verify `RECVMSG`, `SENDMSG`, `RECV`, `SEND`, `TIMEOUT`, `ASYNC_CANCEL` and
+`IP_PKTINFO`, and perform a loopback exchange. `dhxpro` runs the same probe at startup, before
 opening the store and binding port 67, and fails startup if any capability is
 unavailable. Required capabilities are never replaced by another backend.
 
@@ -103,18 +105,28 @@ exclusive store lock are unchanged. The io_uring event loop never holds the
 state lock while waiting for completions, so management stays responsive
 between packets.
 
-The control socket uses blocking `std::os::unix::net` streams on its own
-thread; this does not touch the io_uring DHCP path. The wire format is one
-4-byte big-endian length followed by a postcard-encoded request or response.
+The control listener, handshake and small management RPCs use
+`std::os::unix::net` streams on the dedicated control thread. Reservation
+listing uses `io_uring` `RECV`/`SEND` operations on both `dhxpro` and
+`dhxtool`; the rest of the DHCP io_uring event loop remains independent. Each
+stream operation has a short ring timeout so daemon shutdown and client
+cancellation can cancel and reap outstanding socket operations. The wire
+format is one 4-byte big-endian length followed by a postcard-encoded request
+or response.
 
 The first frame must be a protocol handshake; `dhxtool` refuses to operate
 against a different control protocol version. Both binaries must be upgraded
 together to use protocol v1. The protocol version remains 1 unless the user
 explicitly commands a change; feature work does not bump it. Frames are capped
 at 1 MiB, and the daemon allows
-about five seconds to receive each complete request. Reservation listings stream
-a snapshot sorted by MAC, with large records split across frames. The state
-lock is released before streaming begins.
+about five seconds to receive each complete request. Reservation listings
+stream a snapshot sorted by MAC, with large records split across frames. The
+state lock is released before streaming begins. `dhxtool` decodes and renders
+records incrementally rather than collecting the complete response. Ctrl+C or
+SIGTERM cancels the client-side read and closes the socket; process termination
+also closes the socket, causing the daemon to stop its pending send. The daemon
+checks its shutdown flag during the stream and cancels pending ring operations
+before releasing their buffers.
 
 The socket defaults to `/run/dhxpro.sock` and has mode `0600`. The daemon
 also checks that each connecting peer has the same effective UID before reading
@@ -178,8 +190,8 @@ cargo test --no-run --target armv7-unknown-linux-musleabihf
 Target requirements and assumptions:
 
 - ARMv7-A, little-endian, EABI5 hard-float, static musl runtime.
-- Linux kernel with `CONFIG_IO_URING=y` and the `RECVMSG`, `SENDMSG`, `TIMEOUT`
-  and `ASYNC_CANCEL` operations used by the event loop.
+- Linux kernel with `CONFIG_IO_URING=y` and the `RECVMSG`, `SENDMSG`, `RECV`,
+  `SEND`, `TIMEOUT` and `ASYNC_CANCEL` operations used by DHCP and control I/O.
 - `IP_PKTINFO` ancillary data on the DHCP receive path.
 - A writable persistent filesystem for `storage.path`; the store file is
   preallocated to `storage.file_size_mib` and must fit on that filesystem.

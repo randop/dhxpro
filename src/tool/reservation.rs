@@ -6,6 +6,7 @@
 //! the service uses. Every mutation goes through the same durable redo journal.
 
 use std::fmt::Write as _;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -192,7 +193,7 @@ fn verify_store(client: &mut ControlClient, configured_path: &Path) -> Result<()
 }
 
 trait Backend {
-    fn list(&mut self) -> Result<Vec<ReservationRecord>>;
+    fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()>;
     fn add(
         &mut self,
         mac: MacAddr,
@@ -226,8 +227,8 @@ impl OnlineBackend {
 }
 
 impl Backend for OnlineBackend {
-    fn list(&mut self) -> Result<Vec<ReservationRecord>> {
-        self.client.list_reservations()
+    fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()> {
+        self.client.stream_reservations(|record| visit(record))
     }
 
     fn add(
@@ -289,8 +290,11 @@ struct OfflineBackend<'a> {
 }
 
 impl Backend for OfflineBackend<'_> {
-    fn list(&mut self) -> Result<Vec<ReservationRecord>> {
-        admin::list(&self.coordinator)
+    fn list(&mut self, visit: &mut dyn FnMut(ReservationRecord) -> Result<()>) -> Result<()> {
+        for record in admin::list(&self.coordinator)? {
+            visit(record)?;
+        }
+        Ok(())
     }
 
     fn add(
@@ -351,8 +355,9 @@ fn unexpected(response: &Response) -> Error {
 fn execute(backend: &mut dyn Backend, action: Action) -> Result<()> {
     match action {
         Action::List => {
-            let records = backend.list()?;
-            println!("{}", format_listing(&records));
+            let mut output = ReservationListOutput::default();
+            backend.list(&mut |record| output.push(&record))?;
+            output.finish()?;
         }
         Action::Add {
             mac,
@@ -388,38 +393,81 @@ fn execute(backend: &mut dyn Backend, action: Action) -> Result<()> {
     Ok(())
 }
 
+/// Incremental renderer for `reservation list`. Rows are flushed as records
+/// arrive so Ctrl+C can stop a large listing without first buffering all rows.
+#[derive(Default)]
+struct ReservationListOutput {
+    header_written: bool,
+    row_written: bool,
+}
+
+impl ReservationListOutput {
+    fn push(&mut self, record: &ReservationRecord) -> Result<()> {
+        let stdout = io::stdout();
+        let mut stdout = stdout.lock();
+        for (subnet_id, entry) in &record.entries_by_subnet {
+            if !self.header_written {
+                writeln!(stdout, "{}", listing_header())?;
+                self.header_written = true;
+            }
+            writeln!(stdout, "{}", format_listing_row(record, subnet_id, entry))?;
+            self.row_written = true;
+        }
+        stdout.flush()?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if !self.row_written {
+            writeln!(io::stdout().lock(), "no reservations")?;
+        }
+        Ok(())
+    }
+}
+
 /// Render the reservation table printed by `reservation list`. The result has
-/// no trailing newline.
+/// no trailing newline; retained for deterministic formatting tests.
+#[cfg(test)]
 fn format_listing(records: &[ReservationRecord]) -> String {
     let mut rows = Vec::new();
     for record in records {
         for (subnet_id, entry) in &record.entries_by_subnet {
-            let mut row = String::new();
-            let _ = write!(
-                row,
-                "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
-                record.mac,
-                subnet_id,
-                entry.ip,
-                if entry.enabled { "enabled" } else { "disabled" },
-                entry.hostname.as_deref().unwrap_or("-"),
-                entry.updated_at
-            );
-            rows.push(row);
+            rows.push(format_listing_row(record, subnet_id, entry));
         }
     }
     if rows.is_empty() {
         return "no reservations".to_string();
     }
-
-    let header = format!(
-        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
-        "MAC", "SUBNET", "IP", "STATE", "HOSTNAME"
-    );
-    std::iter::once(header)
+    std::iter::once(listing_header().to_string())
         .chain(rows)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn listing_header() -> String {
+    format!(
+        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  UPDATED",
+        "MAC", "SUBNET", "IP", "STATE", "HOSTNAME"
+    )
+}
+
+fn format_listing_row(
+    record: &ReservationRecord,
+    subnet_id: &str,
+    entry: &dhxpro::model::ReservationEntry,
+) -> String {
+    let mut row = String::new();
+    let _ = write!(
+        row,
+        "{:<12}  {:<16}  {:<15}  {:<8}  {:<24}  {}",
+        record.mac,
+        subnet_id,
+        entry.ip,
+        if entry.enabled { "enabled" } else { "disabled" },
+        entry.hostname.as_deref().unwrap_or("-"),
+        entry.updated_at
+    );
+    row
 }
 
 #[cfg(test)]

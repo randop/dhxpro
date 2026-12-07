@@ -99,8 +99,8 @@ fn run(program: &str, args: &[&str]) -> Output {
 }
 
 /// Stand in for a running service: own the store through `DhcpServer` and
-/// serve the real control protocol. Tests cannot bind UDP port 67 or rely on
-/// io_uring, but everything above the DHCP transport is exercised.
+/// serve the real control protocol. Tests cannot bind UDP port 67; the online
+/// reservation stream still exercises its io_uring send/receive path.
 fn running_service(fx: &Fixture) -> (Arc<Mutex<DhcpServer>>, ControlServer) {
     let config = Config::load(&fx.config).unwrap();
     let options = StoreOptions::from_config(&config.storage);
