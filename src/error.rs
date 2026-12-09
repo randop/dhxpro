@@ -20,7 +20,7 @@ pub enum Error {
     ConfigParse {
         path: PathBuf,
         #[source]
-        source: yaml_serde::Error,
+        source: serde_yaml::Error,
     },
 
     #[error("storage error: {0}")]

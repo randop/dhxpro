@@ -76,6 +76,8 @@ pub struct SubnetConfig {
     pub offer_hold_seconds: u32,
     pub decline_hold_seconds: u32,
     pub allocation_strategy: AllocationStrategy,
+    /// Optional network-boot files for iPXE/BIOS/UEFI clients.
+    pub boot: Option<BootConfig>,
 }
 
 impl SubnetConfig {
@@ -146,6 +148,29 @@ impl SubnetConfig {
     }
 }
 
+/// Per-subnet network boot files, selected by client firmware class the same
+/// way the Kea `ipxe`, `bios` and `uefi-x64` client-classes are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootConfig {
+    /// HTTP(S) iPXE script served to native iPXE clients, carried in DHCP
+    /// option 67.
+    pub ipxe_script: String,
+    /// Chainload image for BIOS clients (client architecture 0).
+    pub bios: BootFile,
+    /// Chainload image for UEFI x64 clients (client architectures 7 and 9).
+    pub uefi_x64: BootFile,
+}
+
+/// Chainload image for one firmware class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootFile {
+    /// Optional `next-server` override encoded as the BOOTP `siaddr`. When
+    /// absent the reply leaves `siaddr` unspecified.
+    pub next_server: Option<Ipv4Addr>,
+    /// DHCP option 67 boot file name; at most 255 bytes.
+    pub boot_file: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayConfig {
     pub giaddr: Ipv4Addr,
@@ -180,7 +205,7 @@ impl Config {
     }
 
     pub fn parse_str(text: &str) -> Result<Self> {
-        let raw: RawConfig = yaml_serde::from_str(text).map_err(|source| Error::ConfigParse {
+        let raw: RawConfig = serde_yaml::from_str(text).map_err(|source| Error::ConfigParse {
             path: PathBuf::from("<memory>"),
             source,
         })?;
@@ -269,9 +294,27 @@ impl Config {
             format!("control socket: {}", self.control_socket_path().display()),
         ];
         for subnet in &self.subnets {
+            let boot = subnet
+                .boot
+                .as_ref()
+                .map(|boot| {
+                    format!(
+                        "; boot: ipxe {}; bios {} via {}; uefi-x64 {} via {}",
+                        boot.ipxe_script,
+                        boot.bios.boot_file,
+                        boot.bios
+                            .next_server
+                            .map_or_else(|| "unspecified".to_string(), |ip| ip.to_string()),
+                        boot.uefi_x64.boot_file,
+                        boot.uefi_x64
+                            .next_server
+                            .map_or_else(|| "unspecified".to_string(), |ip| ip.to_string())
+                    )
+                })
+                .unwrap_or_default();
             lines.push(format!(
                 "subnet {:?}: {} on {}; server {}; range {}..={}; strategy {}; lease {}s; \
-                 offer hold {}s; decline hold {}s; exclusions {}",
+                 offer hold {}s; decline hold {}s; exclusions {}{}",
                 subnet.id,
                 subnet.cidr,
                 subnet.interface.as_deref().unwrap_or("(relay only)"),
@@ -282,7 +325,8 @@ impl Config {
                 subnet.lease_seconds,
                 subnet.offer_hold_seconds,
                 subnet.decline_hold_seconds,
-                subnet.exclusions.len()
+                subnet.exclusions.len(),
+                boot
             ));
         }
         for relay in &self.relays {
@@ -554,6 +598,8 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
     exclusions.insert(network);
     exclusions.insert(broadcast);
 
+    let boot = raw.boot.map(validate_boot).transpose()?;
+
     let mut eligible = 0u64;
     let mut candidate = range_start;
     loop {
@@ -637,6 +683,7 @@ fn validate_subnet(raw: RawSubnet) -> Result<SubnetConfig> {
         offer_hold_seconds: raw.offer_hold_seconds,
         decline_hold_seconds: raw.decline_hold_seconds,
         allocation_strategy,
+        boot,
     })
 }
 
@@ -685,6 +732,43 @@ fn validate_domain_name(domain: &str) -> Result<()> {
                 "domain_name {domain:?} contains an invalid character"
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_boot(raw: RawBoot) -> Result<BootConfig> {
+    validate_boot_target("ipxe_script", &raw.ipxe_script)?;
+    Ok(BootConfig {
+        ipxe_script: raw.ipxe_script,
+        bios: validate_boot_file("bios", raw.bios)?,
+        uefi_x64: validate_boot_file("uefi_x64", raw.uefi_x64)?,
+    })
+}
+
+fn validate_boot_file(field: &str, raw: RawBootFile) -> Result<BootFile> {
+    validate_boot_target(field, &raw.boot_file)?;
+    let next_server = raw
+        .next_server
+        .map(|value| parse_ipv4(&value))
+        .transpose()
+        .map_err(|error| Error::config(format!("boot.{field}.next_server: {error}")))?;
+    Ok(BootFile {
+        next_server,
+        boot_file: raw.boot_file,
+    })
+}
+
+/// Boot file names ride DHCP option 67, whose length byte caps values at 255
+/// octets; reject oversized names at config time instead of failing per reply.
+fn validate_boot_target(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::config(format!("boot.{field} must not be empty")));
+    }
+    if value.len() > usize::from(u8::MAX) {
+        return Err(Error::config(format!(
+            "boot.{field} is {} bytes; the DHCP option 67 length is limited to 255",
+            value.len()
+        )));
     }
     Ok(())
 }
@@ -761,6 +845,8 @@ struct RawSubnet {
     dns_servers: Vec<String>,
     #[serde(default)]
     domain_name: Option<String>,
+    #[serde(default)]
+    boot: Option<RawBoot>,
     lease_seconds: u32,
     offer_hold_seconds: u32,
     decline_hold_seconds: u32,
@@ -772,6 +858,22 @@ struct RawSubnet {
 struct RawRange {
     start: String,
     end: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBoot {
+    ipxe_script: String,
+    bios: RawBootFile,
+    uefi_x64: RawBootFile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBootFile {
+    #[serde(default)]
+    next_server: Option<String>,
+    boot_file: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1141,5 +1243,55 @@ mod tests {
         assert!(summary.contains("2 subnet(s)"), "{summary}");
         assert!(summary.contains("1 relay mapping"), "{summary}");
         assert!(summary.contains("state.feox"), "{summary}");
+    }
+
+    #[test]
+    fn boot_configuration_is_validated() {
+        let yaml = valid_yaml().replace("        next_server: 10.0.0.1\n", "");
+        let config = Config::parse_str(&yaml).unwrap();
+        let boot = config.subnet("lan").unwrap().boot.clone().unwrap();
+        assert_eq!(boot.ipxe_script, "http://ipxe.example/boot.ipxe");
+        assert_eq!(boot.bios.boot_file, "undionly.kpxe");
+        assert_eq!(boot.bios.next_server, None);
+        assert_eq!(boot.uefi_x64.boot_file, "ipxe.efi");
+        assert!(config.subnet("guest").unwrap().boot.is_none());
+        for (config, next_server) in [
+            (config, "unspecified"),
+            (Config::parse_str(&valid_yaml()).unwrap(), "10.0.0.1"),
+        ] {
+            let details = config.details();
+            assert!(
+                details.contains(&format!(
+                    "boot: ipxe http://ipxe.example/boot.ipxe; bios undionly.kpxe via {next_server}; uefi-x64 ipxe.efi via {next_server}"
+                )),
+                "{details}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_rejects_empty_boot_file() {
+        let yaml = mutate(&valid_yaml(), "boot_file: undionly.kpxe", "boot_file: ''");
+        let error = Config::parse_str(&yaml).unwrap_err().to_string();
+        assert!(error.contains("must not be empty"), "{error}");
+    }
+
+    #[test]
+    fn boot_rejects_oversized_ipxe_script() {
+        let script = format!("http://ipxe.example/{}", "a".repeat(250));
+        let yaml = mutate(&valid_yaml(), "http://ipxe.example/boot.ipxe", &script);
+        let error = Config::parse_str(&yaml).unwrap_err().to_string();
+        assert!(error.contains("255"), "{error}");
+    }
+
+    #[test]
+    fn boot_rejects_invalid_next_server() {
+        let yaml = mutate(
+            &valid_yaml(),
+            "next_server: 10.0.0.1",
+            "next_server: not-an-ip",
+        );
+        let error = Config::parse_str(&yaml).unwrap_err().to_string();
+        assert!(error.contains("next_server"), "{error}");
     }
 }

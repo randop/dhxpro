@@ -1,6 +1,6 @@
 [package]
 name = "dhxpro"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.87"
 publish = false
@@ -27,9 +27,9 @@ path = "src/tool/main.rs"
 # io-uring crate, persistence is selected by device_path, and leaving the
 # default jemalloc feature disabled selects the system allocator.
 feoxdb = { version = "=0.6.0", default-features = false, features = ["io_uring", "persistent", "system-alloc"] }
-io-uring = "=0.7.17"
+io-uring = "=0.7.15"
 serde = { version = "1", features = ["derive"] }
-yaml_serde = "0.10"
+serde_yaml = "0.9"
 postcard = { version = "1", features = ["alloc"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
