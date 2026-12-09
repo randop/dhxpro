@@ -32,7 +32,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temporary directory");
         let store = dir.path().join("state.feox");
         let socket = dir.path().join("control.sock");
         let config = dir.path().join("dhxpro.yaml");
@@ -49,14 +49,18 @@ impl Fixture {
         let yaml = yaml
             .replacen(
                 "storage:\n",
-                &format!("control_socket: {socket:?}\nstorage:\n"),
+                &format!("control_socket: {}\nstorage:\n", socket.display()),
                 1,
             )
-            .replacen("/var/lib/dhxpro/state.feox", &format!("{store:?}"), 1)
+            .replacen(
+                "/var/lib/dhxpro/state.feox",
+                &store.display().to_string(),
+                1,
+            )
             .replacen("file_size_mib: 64", "file_size_mib: 16", 1)
             .replacen("max_memory_mib: 64", "max_memory_mib: 16", 1)
             .replacen("hash_bits: 16", "hash_bits: 12", 1);
-        std::fs::write(&config, yaml).unwrap();
+        std::fs::write(&config, yaml).expect("write example config");
 
         Self {
             _dir: dir,
@@ -82,7 +86,7 @@ impl Fixture {
             "dhxtool {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).unwrap()
+        String::from_utf8(output.stdout).expect("dhxtool stdout is UTF-8")
     }
 
     /// Run dhxtool, require failure and return stderr.
@@ -93,7 +97,7 @@ impl Fixture {
             "dhxtool {args:?} unexpectedly succeeded: {}",
             String::from_utf8_lossy(&output.stdout)
         );
-        String::from_utf8(output.stderr).unwrap()
+        String::from_utf8(output.stderr).expect("dhxtool stderr is UTF-8")
     }
 }
 
@@ -108,10 +112,12 @@ fn run(program: &str, args: &[&str]) -> Output {
 /// serve the real control protocol. Tests cannot bind UDP port 67; the online
 /// reservation stream still exercises its `io_uring` send/receive path.
 fn running_service(fx: &Fixture) -> (Arc<Mutex<DhcpServer>>, ControlServer) {
-    let config = Config::load(&fx.config).unwrap();
+    let config = Config::load(&fx.config).expect("load test configuration");
     let options = StoreOptions::from_config(&config.storage);
-    let server = Arc::new(Mutex::new(DhcpServer::new(config, &options).unwrap()));
-    let control = ControlServer::start(Arc::clone(&server)).unwrap();
+    let server = Arc::new(Mutex::new(
+        DhcpServer::new(config, &options).expect("create DHCP server"),
+    ));
+    let control = ControlServer::start(Arc::clone(&server)).expect("start control server");
     (server, control)
 }
 
@@ -123,10 +129,10 @@ fn text(bytes: &[u8]) -> String {
 /// service owns the store. The timestamps are far in the future so the lease
 /// remains live for the duration of the test.
 fn seed_lease(fx: &Fixture, mac: &str, subnet: &str, ip: Ipv4Addr, hostname: &str) {
-    let config = Config::load(&fx.config).unwrap();
+    let config = Config::load(&fx.config).expect("load test configuration");
     let options = StoreOptions::from_config(&config.storage);
-    let mut coordinator = StateCoordinator::open(&options).unwrap();
-    let mac = MacAddr::parse(mac).unwrap();
+    let mut coordinator = StateCoordinator::open(&options).expect("open state coordinator");
+    let mac = MacAddr::parse(mac).expect("parse test MAC address");
     let now = 3_999_996_400;
     let expires_at = 4_000_000_000;
     let mut record = LeaseRecord {
@@ -161,12 +167,18 @@ fn seed_lease(fx: &Fixture, mac: &str, subnet: &str, ip: Ipv4Addr, hostname: &st
     coordinator
         .apply(
             vec![
-                JournalOp::put(keys::lease_key(mac), encode_record(&record).unwrap()),
-                JournalOp::put(keys::ip_owner_key(ip), encode_record(&owner).unwrap()),
+                JournalOp::put(
+                    keys::lease_key(mac),
+                    encode_record(&record).expect("encode lease record"),
+                ),
+                JournalOp::put(
+                    keys::ip_owner_key(ip),
+                    encode_record(&owner).expect("encode owner record"),
+                ),
             ],
             now,
         )
-        .unwrap();
+        .expect("seed lease journal");
 }
 
 #[test]
@@ -523,7 +535,7 @@ fn smoke_test_runs_storage_and_io_uring_probes() {
     let fx = Fixture::new();
     let stdout = fx.tool_ok(&["smoke-test"]);
     assert!(stdout.contains("storage smoke test: PASS"), "{stdout}");
-    assert!(stdout.contains("io_uring smoke test: PASS"), "{stdout}");
+    assert!(stdout.contains("`io_uring` smoke test: PASS"), "{stdout}");
 }
 
 #[test]
