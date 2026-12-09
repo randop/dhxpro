@@ -283,9 +283,17 @@ impl ReceiveBuffers {
         msghdr.msg_iov = std::ptr::from_mut(&mut *self.iov);
         msghdr.msg_iovlen = 1;
         msghdr.msg_control = self.control.as_mut_ptr().cast::<libc::c_void>();
-        msghdr.msg_controllen = std::mem::size_of_val(&*self.control)
+        let control_len = std::mem::size_of_val(&*self.control);
+        // These libc ABIs use socklen_t for msg_controllen instead of size_t.
+        #[cfg(any(
+            target_env = "musl",
+            target_env = "ohos",
+            all(target_env = "uclibc", target_arch = "arm")
+        ))]
+        let control_len = control_len
             .try_into()
             .expect("receive control buffer length fits msg_controllen");
+        msghdr.msg_controllen = control_len;
         msghdr.msg_flags = 0;
     }
 }
