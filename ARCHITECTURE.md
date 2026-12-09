@@ -37,7 +37,9 @@ The project builds two static executables from one crate:
   storage I/O.
 - `src/main.rs` is the `dhxpro` service entry point: load the configuration,
   run the readiness checks, open the store, bind DHCP, start the control
-  channel and serve.
+  channel and HTTP adapter, then serve.
+- `src/api/` maps HTTP management routes to the Unix control protocol; it does
+  not touch DHCP state or FeOxDB directly.
 - `src/admin.rs` holds the reservation management logic (validation and
   durable journaled mutations). It is shared by the control channel, the
   offline `dhxtool` path and the service's tests.
@@ -56,6 +58,149 @@ verify `RECVMSG`, `SENDMSG`, `RECV`, `SEND`, `TIMEOUT`, `ASYNC_CANCEL` and
 `IP_PKTINFO`, and perform a loopback exchange. `dhxpro` runs the same probe at startup, before
 opening the store and binding port 67, and fails startup if any capability is
 unavailable. Required capabilities are never replaced by another backend.
+
+## HTTP management API
+
+`src/api/` exposes a small HTTP/1.1 interface on loopback (`127.0.0.1:8080`
+by default; `DHXPRO_API_BIND` overrides the address). The API process is an
+adapter only: each HTTP request connects to the configured Unix control
+socket, completes protocol-v1 handshake, and maps the route to the existing
+`Request`/`Response` vocabulary. It never accesses FeOxDB or `DhcpServer`
+directly. Reservation and lease listing are received through
+`ControlClient::stream_reservations` and `ControlClient::stream_leases`,
+which use the existing cancellable `io_uring` receive path. The API is disabled unless `DHXPRO_API_TOKEN` is set to a secret of at least
+32 bytes. Requests require `Authorization: Bearer <token>`. The default bind
+is `127.0.0.1:8080`; `DHXPRO_API_BIND` can override it, but non-loopback
+binds require a TLS reverse proxy and restricted listener access as described
+in the [deployment guidance](README.md#http-management-api).
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6757539d8b1a3249e844bd5c7635e224ca767e80d4d1399bc92420fb4b1d4beb -->
+
+### **HTTP REST API**
+
+```mermaid
+flowchart TD
+    A["dhxpro daemon startup"] --> B["Load configuration and run preflight"]
+    B --> C["Initialize DHCP server and storage"]
+    C --> D["Bind DHCP UDP socket"]
+    D --> E["Start ControlServer"]
+    E --> F["Start HTTP ApiServer"]
+
+    F --> G{"DHXPRO_API_TOKEN configured?"}
+    G -->|No| H["HTTP API disabled"]
+    G -->|Yes| I["Validate token: minimum 32 bytes"]
+
+    I --> J["Bind HTTP listener<br/>Default: 127.0.0.1:8080"]
+    J --> K["Non-blocking TCP accept loop"]
+    K --> L["Spawn worker when a slot is available"]
+
+    L --> M["Read HTTP/1.1 request<br/>64 KiB and 5-second limits"]
+    M --> N{"Valid HTTP request?"}
+    N -->|No| O["400 Bad Request or 408 Request Timeout"]
+    N -->|Yes| P{"Valid Bearer token?"}
+
+    P -->|No| Q["401 Unauthorized"]
+    P -->|Yes| R["Connect ControlClient<br/>Unix Domain Socket"]
+
+    R --> S["Control protocol v1<br/>Hello handshake"]
+    S --> T{"Handshake successful?"}
+    T -->|No| U["Return error response"]
+    T -->|Yes| V["Route HTTP request"]
+
+    V --> W{"HTTP method and path"}
+
+    W -->|GET /health| H1["Health response"]
+    W -->|GET /v1/status| H2["Request status"]
+    W -->|GET /v1/reservations| H3["List reservations"]
+    W -->|GET /v1/leases| H4["List leases"]
+
+    W -->|POST /v1/reservations| H5["Add reservation"]
+    W -->|"PUT /v1/reservations/{mac}"| H6["Update reservation"]
+    W -->|"POST .../{mac}/enable"| H7["Enable reservation"]
+    W -->|"POST .../{mac}/disable"| H8["Disable reservation"]
+    W -->|"DELETE .../{mac}/{subnet}"| H9["Remove reservation"]
+
+    W -->|Unknown route| NF["404 Not Found"]
+
+    H1 --> RESP["Write JSON HTTP response"]
+    H2 --> CS["ControlServer"]
+    H3 --> UR["io_uring streaming"]
+    H4 --> UR
+    H5 --> CS
+    H6 --> CS
+    H7 --> CS
+    H8 --> CS
+    H9 --> CS
+
+    UR --> CS
+    CS --> DS["DhcpServer"]
+    DS --> DB["FeOxDB storage"]
+    DB --> CS
+    CS --> RESP
+
+    RESP --> END["Close HTTP connection"]
+    O --> END
+    Q --> END
+    U --> END
+    NF --> END
+
+    style DB fill:#dcefe2,stroke:#388e5c,color:#163d27
+    style UR fill:#dce8fa,stroke:#3976ba,color:#17365d
+    style RESP fill:#e8e1fa,stroke:#7956b3,color:#30204b
+```
+
+### **Control socket and io_uring request sequence**
+
+```mermaid
+sequenceDiagram
+    participant Client as HTTP client
+    participant API as HTTP API worker
+    participant Control as Unix control server
+    participant State as DHCP server and FeOxDB
+    Client->>API: HTTP/1.1 request with bearer token
+    API->>API: Parse request and verify token
+    API->>Control: Connect and send Hello (protocol 1)
+    Control-->>API: Hello with version and PID
+    alt Status or reservation mutation
+        API->>Control: Send framed request
+        Control->>State: Read status or apply mutation
+        State-->>Control: Operation result
+        Control-->>API: Send framed response
+        API-->>Client: HTTP status and JSON response
+    else Reservation or lease listing
+        API->>Control: Send listing request
+        loop Each record
+            Control->>State: Read from reservation snapshot or lease page
+            Control-->>API: Send record frames via io_uring
+            API-->>Client: Write record to chunked JSON array
+        end
+        Control-->>API: Send stream end marker
+        API-->>Client: Finish JSON array and HTTP transfer
+    end
+```
+
+### **Architectural boundaries**
+
+```mermaid
+flowchart LR
+    HTTP["HTTP client"] --> API
+    CLI["dhxtool (online)"] --> Control
+
+    subgraph Daemon["dhxpro daemon"]
+        API["HTTP API adapter"] -->|"Unix socket: protocol v1"| Control["Control server"]
+        Control --> State["DHCP server and state coordinator"]
+        DHCP["DHCP io_uring transport"] --> State
+        State --> Store[("FeOxDB")]
+    end
+
+    Peer["DHCP client or relay"] --> DHCP
+```
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+The HTTP API is an adapter, not another backend. It never accesses FeOxDB directly or independently modifies DHCP state. All management operations go through the existing versioned Unix domain control protocol. Reservation and lease listings retain the existing `io_uring` streaming transport.
 
 ## Storage model
 

@@ -85,6 +85,7 @@ fn serve(config_path: &Path) -> Result<()> {
         "dhxpro: opening persistent store {}",
         config.storage.path.display()
     );
+    let control_socket_path = config.control_socket_path();
     let server = DhcpServer::new(config, store)?;
     eprintln!("dhxpro: storage health: {:?}", server.health());
     let server = Arc::new(Mutex::new(server));
@@ -99,7 +100,14 @@ fn serve(config_path: &Path) -> Result<()> {
         control.socket_path().display(),
         control::PROTOCOL_VERSION
     );
+    let api = dhxpro::api::ApiServer::start(&control_socket_path)?;
+    if let Some(api) = &api {
+        eprintln!("dhxpro: HTTP API listening on {}", api.address());
+    } else {
+        eprintln!("dhxpro: HTTP API disabled (set DHXPRO_API_TOKEN to enable)");
+    }
     socket.run(&server)?;
+    drop(api);
     drop(control);
     eprintln!("dhxpro: stopped");
     Ok(())
