@@ -354,6 +354,15 @@ impl SendOp {
             // SAFETY: `CMSG_LEN` is a pure size computation from the libc crate.
             let cmsg_len =
                 usize::try_from(unsafe { libc::CMSG_LEN(pktinfo_len) }).unwrap_or(usize::MAX);
+            // These libc ABIs use socklen_t for cmsg_len instead of size_t.
+            #[cfg(any(
+                target_env = "musl",
+                target_env = "ohos",
+                all(target_env = "uclibc", target_arch = "arm")
+            ))]
+            let cmsg_len = cmsg_len
+                .try_into()
+                .expect("control message length fits cmsg_len");
             #[expect(
                 clippy::multiple_unsafe_ops_per_block,
                 reason = "writing the cmsghdr and in_pktinfo is one logical control-message setup"
@@ -366,9 +375,7 @@ impl SendOp {
                 let cmsg = control.as_mut_ptr().cast::<libc::cmsghdr>();
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
-                (*cmsg).cmsg_len = cmsg_len
-                    .try_into()
-                    .expect("control message length fits cmsg_len");
+                (*cmsg).cmsg_len = cmsg_len;
                 let info = libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>();
                 (*info).ipi_ifindex = libc::c_int::try_from(ifindex).unwrap_or(0);
                 (*info).ipi_spec_dst = libc::in_addr {
@@ -377,6 +384,15 @@ impl SendOp {
                 (*info).ipi_addr = libc::in_addr { s_addr: 0 };
             }
             msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+            // These libc ABIs use socklen_t for msg_controllen instead of size_t.
+            #[cfg(any(
+                target_env = "musl",
+                target_env = "ohos",
+                all(target_env = "uclibc", target_arch = "arm")
+            ))]
+            let control_len = control_len
+                .try_into()
+                .expect("send control buffer length fits msg_controllen");
             msg_controllen = control_len;
         }
         let msghdr = Box::new(libc::msghdr {
@@ -387,9 +403,7 @@ impl SendOp {
             msg_iov: std::ptr::from_mut(&mut *iov),
             msg_iovlen: 1,
             msg_control,
-            msg_controllen: msg_controllen
-                .try_into()
-                .expect("send control buffer length fits msg_controllen"),
+            msg_controllen,
             msg_flags: 0,
         });
 
