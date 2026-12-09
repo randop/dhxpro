@@ -91,9 +91,11 @@ export function writeConfig(env) {
   const storeDir = path.join(env.workdir, 'store');
   mkdirSync(storeDir, { recursive: true });
   const storePath = path.join(storeDir, 'state.feox');
+  const controlSocketPath = path.join(env.workdir, 'control.sock');
   const configPath = path.join(env.workdir, 'config.yaml');
 
   const yaml = `schema_version: 1
+control_socket: ${JSON.stringify(controlSocketPath)}
 storage:
   path: ${JSON.stringify(storePath)}
   file_size_mib: 16
@@ -170,7 +172,22 @@ export function seedReservation(env, configPath) {
     RESERVED.hostname,
   ]);
   const listing = runCli(env, configPath, ['reservation', 'list']);
-  if (!listing.includes('02aabbccdd01') || !listing.includes(RESERVED.ip)) {
+  const expectedMac = RESERVED.mac
+    .replaceAll(':', '')
+    .toLowerCase();
+
+  const reservationPersisted = listing
+    .split(/\r?\n/)
+    .some((line) => {
+      const [mac, , ip] = line.trim().split(/\s+/);
+
+      return (
+        mac?.replaceAll(':', '').toLowerCase() === expectedMac &&
+        ip === RESERVED.ip
+      );
+    });
+
+  if (!reservationPersisted) {
     throw new Error(`reservation was not persisted:\n${listing}`);
   }
 }
