@@ -28,7 +28,7 @@ pub enum Error {
         path: PathBuf,
         /// Underlying YAML parser error.
         #[source]
-        source: serde_yaml::Error,
+        source: yaml_serde::Error,
     },
 
     /// `FeOxDB` returned a storage error.

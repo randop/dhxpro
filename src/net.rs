@@ -283,7 +283,9 @@ impl ReceiveBuffers {
         msghdr.msg_iov = std::ptr::from_mut(&mut *self.iov);
         msghdr.msg_iovlen = 1;
         msghdr.msg_control = self.control.as_mut_ptr().cast::<libc::c_void>();
-        msghdr.msg_controllen = std::mem::size_of_val(&*self.control);
+        msghdr.msg_controllen = std::mem::size_of_val(&*self.control)
+            .try_into()
+            .expect("receive control buffer length fits msg_controllen");
         msghdr.msg_flags = 0;
     }
 }
@@ -356,7 +358,9 @@ impl SendOp {
                 let cmsg = control.as_mut_ptr().cast::<libc::cmsghdr>();
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
-                (*cmsg).cmsg_len = cmsg_len;
+                (*cmsg).cmsg_len = cmsg_len
+                    .try_into()
+                    .expect("control message length fits cmsg_len");
                 let info = libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>();
                 (*info).ipi_ifindex = libc::c_int::try_from(ifindex).unwrap_or(0);
                 (*info).ipi_spec_dst = libc::in_addr {
@@ -375,7 +379,9 @@ impl SendOp {
             msg_iov: std::ptr::from_mut(&mut *iov),
             msg_iovlen: 1,
             msg_control,
-            msg_controllen,
+            msg_controllen: msg_controllen
+                .try_into()
+                .expect("send control buffer length fits msg_controllen"),
             msg_flags: 0,
         });
 
