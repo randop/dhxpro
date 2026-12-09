@@ -1,4 +1,4 @@
-//! Cancellable io_uring I/O for the reservation stream on the local control socket.
+//! Cancellable `io_uring` I/O for the reservation stream on the local control socket.
 //!
 //! The control listener and the small request/response RPCs remain on their
 //! existing blocking path. Reservation payloads use `IORING_OP_SEND` and
@@ -49,10 +49,10 @@ fn timed_out() -> Error {
     io::Error::new(io::ErrorKind::TimedOut, "reservation stream inactive").into()
 }
 
-/// One io_uring instance attached to a connected Unix stream.
+/// One `io_uring` instance attached to a connected Unix stream.
 ///
 /// Every operation is completed or explicitly cancelled before its buffer is
-/// released. This is important because io_uring retains the user buffer
+/// released. This is important because `io_uring` retains the user buffer
 /// pointer until the corresponding completion is reaped.
 pub(crate) struct ControlSocketUring {
     fd: RawFd,
@@ -125,7 +125,7 @@ impl ControlSocketUring {
                 .flags(libc::MSG_NOSIGNAL)
                 .build()
                 .user_data(USER_DATA_IO);
-            let (returned, result) = match self.run_buffered_io(entry, bytes, stop, &inactivity) {
+            let (returned, result) = match self.run_buffered_io(&entry, bytes, stop, &inactivity) {
                 Ok(completion) => completion,
                 Err(Error::Cancelled) => return Ok(false),
                 Err(Error::Io(error)) if peer_disconnected(&error) => return Ok(false),
@@ -140,12 +140,12 @@ impl ControlSocketUring {
                 if peer_disconnected(&error) {
                     return Ok(false);
                 }
-                if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                if matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
                     continue;
                 }
                 return Err(Error::Io(error));
             }
-            sent += result as usize;
+            sent += kernel_count(result)?;
             inactivity.progress();
         }
         Ok(true)
@@ -168,7 +168,7 @@ impl ControlSocketUring {
                 opcode::Recv::new(Fd(self.fd), buffer.as_mut_ptr().wrapping_add(received), len)
                     .build()
                     .user_data(USER_DATA_IO);
-            let (returned, result) = self.run_buffered_io(entry, buffer, stop, inactivity)?;
+            let (returned, result) = self.run_buffered_io(&entry, buffer, stop, inactivity)?;
             buffer = returned;
             if result == 0 {
                 if received == 0 {
@@ -180,12 +180,12 @@ impl ControlSocketUring {
             }
             if result < 0 {
                 let error = io::Error::from_raw_os_error(-result);
-                if matches!(error.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                if matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
                     continue;
                 }
                 return Err(Error::Io(error));
             }
-            received += result as usize;
+            received += kernel_count(result)?;
             inactivity.progress();
         }
         Ok(Some(buffer))
@@ -194,20 +194,27 @@ impl ControlSocketUring {
     // Own the allocation before publishing its pointer to the kernel.
     fn run_buffered_io(
         &mut self,
-        entry: io_uring::squeue::Entry,
+        entry: &io_uring::squeue::Entry,
         buffer: Vec<u8>,
         stop: &AtomicBool,
         inactivity: &Inactivity,
     ) -> Result<(Vec<u8>, i32)> {
-        assert!(!self.io_pending && !self.timeout_pending);
+        if self.io_pending || self.timeout_pending {
+            return Err(Error::control(
+                "internal error: reservation stream state machine is already busy",
+            ));
+        }
         self.buffer = Some(buffer);
         let result = self.run_io(entry, stop, inactivity)?;
-        Ok((self.buffer.take().unwrap(), result))
+        let buffer = self.buffer.take().ok_or_else(|| {
+            Error::control("internal error: reservation stream buffer vanished during I/O")
+        })?;
+        Ok((buffer, result))
     }
 
     fn run_io(
         &mut self,
-        entry: io_uring::squeue::Entry,
+        entry: &io_uring::squeue::Entry,
         stop: &AtomicBool,
         inactivity: &Inactivity,
     ) -> Result<i32> {
@@ -217,8 +224,11 @@ impl ControlSocketUring {
         if inactivity.remaining().is_zero() {
             return Err(timed_out());
         }
+        // SAFETY: pushing a submission entry is the io-uring crate's unsafe
+        // boundary. The entry borrows `self.buffer`, which stays owned (and
+        // alive) in `self` until the completion is reaped or cancelled.
         unsafe {
-            self.ring.submission().push(&entry).map_err(|_| {
+            self.ring.submission().push(entry).map_err(|_| {
                 Error::control("reservation stream io_uring submission queue is full")
             })?;
         }
@@ -233,7 +243,10 @@ impl ControlSocketUring {
             // Honor that I/O before deciding that no progress was made.
             if !cancelled && !self.io_pending {
                 let (user_data, result) = self.next_completion()?;
-                debug_assert_eq!(user_data, USER_DATA_IO);
+                debug_assert_eq!(
+                    user_data, USER_DATA_IO,
+                    "unexpected completion kind while waiting for I/O"
+                );
                 return Ok(result);
             }
             let remaining = inactivity.remaining();
@@ -246,11 +259,19 @@ impl ControlSocketUring {
                 });
             }
 
-            let timespec = self.timeout.as_mut().unwrap();
-            **timespec = Timespec::new().nsec(remaining.min(CANCEL_POLL).as_nanos() as u32);
-            let timeout = opcode::Timeout::new(timespec.as_ref() as *const Timespec)
+            let timespec = self.timeout.as_mut().ok_or_else(|| {
+                Error::control("internal error: reservation stream timer was released")
+            })?;
+            // Bounded by CANCEL_POLL (100 ms), so the value always fits u32;
+            // the fallback only guards against a future limit change.
+            **timespec = Timespec::new()
+                .nsec(u32::try_from(remaining.min(CANCEL_POLL).as_nanos()).unwrap_or(u32::MAX));
+            let timeout = opcode::Timeout::new(std::ptr::from_ref(timespec.as_ref()))
                 .build()
                 .user_data(USER_DATA_TIMEOUT);
+            // SAFETY: the timer entry borrows `self.timeout`, which stays
+            // owned (and alive) in `self` until its completion is reaped or
+            // cancelled.
             unsafe {
                 self.ring.submission().push(&timeout).map_err(|_| {
                     Error::control("reservation stream io_uring submission queue is full")
@@ -285,6 +306,8 @@ impl ControlSocketUring {
         let cancel = opcode::AsyncCancel::new(target)
             .build()
             .user_data(cancel_id);
+        // SAFETY: the cancellation entry references only `target`'s user-data
+        // value; it keeps no pointers into this struct alive.
         unsafe {
             self.ring.submission().push(&cancel).map_err(|_| {
                 Error::control("reservation stream could not queue io_uring cancellation")
@@ -364,14 +387,16 @@ impl Drop for ControlSocketUring {
     }
 }
 
+/// Converts a non-negative kernel byte count into `usize` without a silent
+/// cast. The caller has already rejected negative values.
+fn kernel_count(result: i32) -> Result<usize> {
+    usize::try_from(result).map_err(|_| Error::net("kernel reported an impossible byte count"))
+}
+
 fn peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EPIPE)
-            | Some(libc::ECONNRESET)
-            | Some(libc::ENOTCONN)
-            | Some(libc::ESHUTDOWN)
-            | Some(libc::ECANCELED)
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ESHUTDOWN | libc::ECANCELED)
     )
 }
 

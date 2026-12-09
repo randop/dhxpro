@@ -16,7 +16,11 @@ use crate::format;
 
 /// Parse and validate the configuration, then print a summary. Touches
 /// neither the network nor the store.
-pub fn config_check(config_path: &Path) -> Result<()> {
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
+pub(crate) fn config_check(config_path: &Path) -> Result<()> {
     let config = Config::load(config_path)?;
     println!("{}", config.details());
     println!("configuration OK");
@@ -25,7 +29,11 @@ pub fn config_check(config_path: &Path) -> Result<()> {
 
 /// Run every readiness check the service runs at startup and fail when the
 /// target is not ready. Takes the exclusive store lock.
-pub fn preflight(config_path: &Path) -> Result<()> {
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
+pub(crate) fn preflight(config_path: &Path) -> Result<()> {
     let config = Config::load(config_path)?;
     let report = preflight::run(&config)?;
     print!("{report}");
@@ -39,9 +47,13 @@ pub fn preflight(config_path: &Path) -> Result<()> {
     }
 }
 
-/// Persistent-storage and io_uring loopback smoke tests. Takes the exclusive
+/// Persistent-storage and `io_uring` loopback smoke tests. Takes the exclusive
 /// store lock.
-pub fn smoke_test(config_path: &Path) -> Result<()> {
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
+pub(crate) fn smoke_test(config_path: &Path) -> Result<()> {
     let config = Config::load(config_path)?;
     let options = StoreOptions::from_config(&config.storage);
     println!("storage smoke test: {}", config.storage.path.display());
@@ -49,16 +61,20 @@ pub fn smoke_test(config_path: &Path) -> Result<()> {
         .map_err(|error| Error::Other(format!("storage smoke test failed: {error}")))?;
     println!("storage smoke test: PASS (put/get/CAS/prefix/flush/reopen)");
 
-    println!("io_uring smoke test: ring + UDP RECVMSG/SENDMSG + IP_PKTINFO");
+    println!("`io_uring` smoke test: ring + UDP RECVMSG/SENDMSG + IP_PKTINFO");
     net::io_uring_smoke_test()
-        .map_err(|error| Error::Other(format!("io_uring smoke test failed: {error}")))?;
-    println!("io_uring smoke test: PASS");
+        .map_err(|error| Error::Other(format!("`io_uring` smoke test failed: {error}")))?;
+    println!("`io_uring` smoke test: PASS");
     Ok(())
 }
 
 /// Query the running service for its pid, storage health and state counts.
 /// Unlike the other diagnostics this requires `dhxpro` to be running.
-pub fn status(config_path: &Path) -> Result<()> {
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
+pub(crate) fn status(config_path: &Path) -> Result<()> {
     let config = Config::load(config_path)?;
     let socket = config.control_socket_path();
     let mut client =
@@ -102,7 +118,11 @@ fn describe_status(status: &StatusReport, server_version: &str) -> String {
 
 /// Normalize a MAC address and show the store keys derived from it. Needs no
 /// configuration and does not open the store.
-pub fn mac(input: &str) -> Result<()> {
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
+pub(crate) fn mac(input: &str) -> Result<()> {
     println!("{}", describe_mac(MacAddr::parse(input)?));
     Ok(())
 }

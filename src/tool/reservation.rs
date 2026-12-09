@@ -24,7 +24,7 @@ use crate::format;
 use crate::listing;
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// List every stored reservation entry.
     List,
 
@@ -93,6 +93,10 @@ enum Action {
         mac: MacAddr,
         subnet: String,
         ip: Ipv4Addr,
+        #[expect(
+            clippy::option_option,
+            reason = "tri-state flag mirroring the control protocol's keep/clear/set semantics"
+        )]
         hostname: Option<Option<String>>,
     },
     Disable {
@@ -158,7 +162,7 @@ impl Action {
 
 /// Execute a reservation operation against the running service when its
 /// control socket is live, and against the store directly otherwise.
-pub fn run(config_path: &Path, command: Command) -> Result<()> {
+pub(crate) fn run(config_path: &Path, command: Command) -> Result<()> {
     let action = Action::parse(command)?;
     let config = Config::load(config_path)?;
     let socket = config.control_socket_path();
@@ -192,8 +196,9 @@ fn verify_store(client: &mut ControlClient, configured_path: &Path) -> Result<()
     };
     if Path::new(&status.store_path) != configured_path {
         return Err(Error::control(format!(
-            "daemon store path {:?} does not match the store path selected by --config ({configured_path:?})",
-            status.store_path
+            "daemon store path {:?} does not match the store path selected by --config ({})",
+            status.store_path,
+            configured_path.display()
         )));
     }
     Ok(())
@@ -208,6 +213,10 @@ trait Backend {
         ip: Ipv4Addr,
         hostname: Option<&str>,
     ) -> Result<()>;
+    #[expect(
+        clippy::option_option,
+        reason = "tri-state flag mirroring the control protocol's keep/clear/set semantics"
+    )]
     fn update(
         &mut self,
         mac: MacAddr,
@@ -360,6 +369,10 @@ fn unexpected(response: &Response) -> Error {
     Error::control_protocol(format!("unexpected reservation response: {response:?}"))
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "stdout is the intended output channel of this CLI"
+)]
 fn execute(
     backend: &mut dyn Backend,
     action: Action,
@@ -442,7 +455,7 @@ fn format_listing(records: &[ReservationRecord]) -> String {
     if rows.is_empty() {
         return "no reservations".to_string();
     }
-    std::iter::once(listing_header().to_string())
+    std::iter::once(listing_header())
         .chain(rows)
         .collect::<Vec<_>>()
         .join("\n")
@@ -482,6 +495,10 @@ mod tests {
 
     use super::*;
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper flag; two wrappers would hide that only one bit varies"
+    )]
     fn entry(subnet: &str, ip: [u8; 4], enabled: bool, hostname: Option<&str>) -> ReservationEntry {
         ReservationEntry {
             subnet_id: subnet.to_string(),

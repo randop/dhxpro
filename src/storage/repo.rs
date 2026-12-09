@@ -1,6 +1,6 @@
-//! Typed FeOxDB access.
+//! Typed `FeOxDB` access.
 //!
-//! FeOxDB provides atomic single-key operations but no multi-key transaction.
+//! `FeOxDB` provides atomic single-key operations but no multi-key transaction.
 //! The coordinator in [`super::coordinator`] layers an idempotent redo journal
 //! on top of the raw repository so that lease, IP-owner and cursor updates
 //! recover as one logical mutation.
@@ -36,6 +36,7 @@ pub const LEASE_SCAN_PAGE: usize = 64;
 ///
 /// The cursor owns only the next key bound, not the records themselves, so a
 /// caller can release the server state lock between pages.
+#[derive(Debug)]
 pub struct LeaseScan {
     start: Vec<u8>,
     end: Vec<u8>,
@@ -43,6 +44,7 @@ pub struct LeaseScan {
 }
 
 impl LeaseScan {
+    /// Creates a cursor over the whole lease keyspace.
     pub fn new() -> Self {
         let (start, end) = keys::prefix_bounds(keys::LEASE_PREFIX);
         Self {
@@ -52,6 +54,7 @@ impl LeaseScan {
         }
     }
 
+    /// True when the cursor has reached the end of the keyspace.
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -63,16 +66,21 @@ impl Default for LeaseScan {
     }
 }
 
+/// Parameters for opening a `FeoxStore`.
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
     /// `None` selects an in-memory store (tests and read-only tooling only).
     pub path: Option<PathBuf>,
+    /// Size of one store file, in bytes.
     pub file_size_bytes: u64,
+    /// In-memory cache budget, in bytes.
     pub max_memory_bytes: usize,
+    /// Hash bits of the store index.
     pub hash_bits: u32,
 }
 
 impl StoreOptions {
+    /// Derives the options from the validated storage configuration.
     pub fn from_config(storage: &StorageConfig) -> Self {
         Self {
             path: Some(storage.path.clone()),
@@ -82,6 +90,7 @@ impl StoreOptions {
         }
     }
 
+    /// Options for an in-memory store.
     pub fn memory() -> Self {
         Self {
             path: None,
@@ -94,15 +103,22 @@ impl StoreOptions {
 
 /// Exclusive advisory lock guarding the single-writer invariant.
 ///
-/// FeOxDB itself does not lock the device file, so dhxpro creates a sibling
+/// `FeOxDB` itself does not lock the device file, so `dhxpro` creates a sibling
 /// `.lock` file and takes a non-blocking `flock`. The lock is released when
 /// the process exits, even after a crash.
+#[derive(Debug)]
 pub struct StoreLock {
     file: File,
     path: PathBuf,
 }
 
 impl StoreLock {
+    /// Takes the exclusive advisory lock next to `store_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StoreLocked`] when another process holds the lock and
+    /// an I/O error for every other failure.
     pub fn acquire(store_path: &Path) -> Result<Self> {
         let mut lock_name = store_path.as_os_str().to_os_string();
         lock_name.push(".lock");
@@ -114,12 +130,12 @@ impl StoreLock {
             .truncate(false)
             .open(&path)?;
 
+        // SAFETY: `file` is an open descriptor owned by this function; flock
+        // only acts on that descriptor during the call.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || error.raw_os_error() == Some(libc::EAGAIN)
-            {
+            if error.raw_os_error() == Some(libc::EWOULDBLOCK | libc::EAGAIN) {
                 return Err(Error::StoreLocked(path));
             }
             return Err(Error::Io(error));
@@ -133,6 +149,7 @@ impl StoreLock {
         Ok(Self { file, path })
     }
 
+    /// Path of the lock file.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -140,20 +157,35 @@ impl StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        // SAFETY: `self.file` is the descriptor owned by this lock and is
+        // dropped right after; the unlock happens exactly once.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
-/// Thin, typed wrapper over a FeOxStore.
+/// Thin, typed wrapper over a `FeoxStore`.
 pub struct Repo {
     store: FeoxStore,
     lock: Option<StoreLock>,
     path: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for Repo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Repo")
+            .field("path", &self.path)
+            .field("lock", &self.lock)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Repo {
+    /// Opens the store described by `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the advisory lock cannot be taken, the store
+    /// cannot be opened, or the path is not valid UTF-8.
     pub fn open(options: &StoreOptions) -> Result<Self> {
         let lock = match &options.path {
             Some(path) => Some(StoreLock::acquire(path)?),
@@ -163,7 +195,10 @@ impl Repo {
         let store = match &options.path {
             Some(path) => {
                 let path = path.to_str().ok_or_else(|| {
-                    Error::State(format!("storage path {:?} is not valid UTF-8", path))
+                    Error::State(format!(
+                        "storage path {} is not valid UTF-8",
+                        path.display()
+                    ))
                 })?;
                 let file_size = if options.file_size_bytes == 0 {
                     64 * 1024 * 1024
@@ -198,23 +233,36 @@ impl Repo {
         })
     }
 
+    /// The store path, or `None` for an in-memory store.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
+    /// Path of the advisory lock file, or `None` for an in-memory store.
     pub fn lock_path(&self) -> Option<&Path> {
         self.lock.as_ref().map(StoreLock::path)
     }
 
+    /// True when the store is backed by a file.
     pub fn is_persistent(&self) -> bool {
         self.path.is_some()
     }
 
+    /// Flushes the store to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the flush fails.
     pub fn flush(&self) -> Result<()> {
         self.store.flush()?;
         Ok(())
     }
 
+    /// Raw value of `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store read fails.
     pub fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match self.store.get(key) {
             Ok(value) => Ok(Some(value)),
@@ -223,12 +271,21 @@ impl Repo {
         }
     }
 
+    /// Stores a raw value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store write fails.
     pub fn put_raw(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.store.insert(key, value)?;
         Ok(())
     }
 
     /// Idempotent delete: a missing key is treated as already deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store delete fails.
     pub fn delete_raw(&self, key: &[u8]) -> Result<()> {
         match self.store.delete(key) {
             Ok(()) | Err(feoxdb::FeoxError::KeyNotFound) => Ok(()),
@@ -237,6 +294,11 @@ impl Repo {
     }
 
     /// Scan every key sharing `prefix`, paginating through `range_query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store read fails or the scan exceeds its
+    /// record cap.
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let (mut start, end) = keys::prefix_bounds(prefix);
         let mut out = Vec::new();
@@ -264,6 +326,12 @@ impl Repo {
     // Reservations
     // ------------------------------------------------------------------
 
+    /// The reservation record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed or inconsistent with
+    /// its key.
     pub fn reservation(&self, mac: MacAddr) -> Result<Option<ReservationRecord>> {
         let key = keys::reservation_key(mac);
         let Some(raw) = self.get_raw(key.as_bytes())? else {
@@ -274,17 +342,34 @@ impl Repo {
         Ok(Some(record))
     }
 
+    /// Stores a reservation record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record fails validation or the store write
+    /// fails.
     pub fn put_reservation(&self, record: &ReservationRecord) -> Result<()> {
         let key = keys::reservation_key(record.mac);
         validate_reservation(record, record.mac, &key)?;
         self.put_raw(key.as_bytes(), &encode_record(record)?)
     }
 
+    /// Deletes the reservation record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store delete fails.
     pub fn delete_reservation(&self, mac: MacAddr) -> Result<()> {
         let key = keys::reservation_key(mac);
         self.delete_raw(key.as_bytes())
     }
 
+    /// Every reservation record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed or inconsistent with its
+    /// key.
     pub fn reservations(&self) -> Result<Vec<ReservationRecord>> {
         self.scan_prefix(keys::RESERVATION_PREFIX)?
             .into_iter()
@@ -301,6 +386,12 @@ impl Repo {
     // Leases
     // ------------------------------------------------------------------
 
+    /// The lease record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed or inconsistent with
+    /// its key.
     pub fn lease(&self, mac: MacAddr) -> Result<Option<LeaseRecord>> {
         let key = keys::lease_key(mac);
         let Some(raw) = self.get_raw(key.as_bytes())? else {
@@ -309,17 +400,34 @@ impl Repo {
         decode_lease(key.as_bytes(), &raw).map(Some)
     }
 
+    /// Stores a lease record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record fails validation or the store write
+    /// fails.
     pub fn put_lease(&self, record: &LeaseRecord) -> Result<()> {
         let key = keys::lease_key(record.mac);
         validate_lease(record, record.mac, &key)?;
         self.put_raw(key.as_bytes(), &encode_record(record)?)
     }
 
+    /// Deletes the lease record keyed by `mac`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store delete fails.
     pub fn delete_lease(&self, mac: MacAddr) -> Result<()> {
         let key = keys::lease_key(mac);
         self.delete_raw(key.as_bytes())
     }
 
+    /// Every lease record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed or inconsistent with its
+    /// key.
     pub fn leases(&self) -> Result<Vec<LeaseRecord>> {
         let mut records = Vec::new();
         self.for_each_lease(|record| {
@@ -331,6 +439,10 @@ impl Repo {
 
     /// Stream leases in store key order, decoding one bounded page at a time.
     /// No sort is applied; callers receive records as the store yields them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from `visit` or from the store.
     pub fn for_each_lease(&self, mut visit: impl FnMut(LeaseRecord) -> Result<()>) -> Result<()> {
         let mut scan = self.lease_scan();
         loop {
@@ -348,6 +460,7 @@ impl Repo {
         Ok(())
     }
 
+    /// Creates a fresh lease streaming cursor.
     pub fn lease_scan(&self) -> LeaseScan {
         LeaseScan::new()
     }
@@ -355,6 +468,10 @@ impl Repo {
     /// Fetch up to `limit` leases from `scan`, advancing the cursor. The caller
     /// can hold a state lock only for this call and stream the returned page
     /// after releasing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store read fails or a record is malformed.
     pub fn lease_page(&self, scan: &mut LeaseScan, limit: usize) -> Result<Vec<LeaseRecord>> {
         if scan.done || limit == 0 {
             return Ok(Vec::new());
@@ -377,6 +494,12 @@ impl Repo {
     // IP owner index
     // ------------------------------------------------------------------
 
+    /// The IP-owner record for `ip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed or inconsistent with
+    /// its key.
     pub fn owner(&self, ip: Ipv4Addr) -> Result<Option<IpOwner>> {
         let key = keys::ip_owner_key(ip);
         let Some(raw) = self.get_raw(key.as_bytes())? else {
@@ -392,6 +515,12 @@ impl Repo {
         Ok(Some(owner))
     }
 
+    /// Stores an IP-owner record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record fails validation or the store write
+    /// fails.
     pub fn put_owner(&self, owner: &IpOwner) -> Result<()> {
         if owner.subnet_id.is_empty() || owner.subnet_id.len() > 64 {
             return Err(Error::State(
@@ -402,11 +531,22 @@ impl Repo {
         self.put_raw(key.as_bytes(), &encode_record(owner)?)
     }
 
+    /// Deletes the IP-owner record for `ip`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store delete fails.
     pub fn delete_owner(&self, ip: Ipv4Addr) -> Result<()> {
         let key = keys::ip_owner_key(ip);
         self.delete_raw(key.as_bytes())
     }
 
+    /// Every IP-owner record, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed or inconsistent with its
+    /// key.
     pub fn owners(&self) -> Result<Vec<IpOwner>> {
         self.scan_prefix(keys::IP_OWNER_PREFIX)?
             .into_iter()
@@ -428,6 +568,12 @@ impl Repo {
     // Subnet metadata
     // ------------------------------------------------------------------
 
+    /// The allocator metadata for `subnet_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is malformed or inconsistent with
+    /// its key.
     pub fn subnet_meta(&self, subnet_id: &str) -> Result<Option<SubnetMeta>> {
         let key = keys::subnet_key(subnet_id);
         let Some(raw) = self.get_raw(key.as_bytes())? else {
@@ -443,6 +589,12 @@ impl Repo {
         Ok(Some(meta))
     }
 
+    /// Stores the allocator metadata for a subnet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record fails validation or the store write
+    /// fails.
     pub fn put_subnet_meta(&self, meta: &SubnetMeta) -> Result<()> {
         if meta.subnet_id.is_empty() || meta.subnet_id.len() > 64 {
             return Err(Error::State(
@@ -457,6 +609,12 @@ impl Repo {
     // Journal intents
     // ------------------------------------------------------------------
 
+    /// Every journal intent, ordered by sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a record is malformed, inconsistent with its
+    /// key, or fails validation.
     pub fn intents(&self) -> Result<Vec<JournalIntent>> {
         let mut intents: Vec<JournalIntent> = self
             .scan_prefix(keys::TXN_PREFIX)?
@@ -483,20 +641,35 @@ impl Repo {
         Ok(intents)
     }
 
+    /// Stores a journal intent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the intent fails validation or the store write
+    /// fails.
     pub fn put_intent(&self, intent: &JournalIntent) -> Result<()> {
         intent.validate()?;
         let key = keys::txn_key(intent.sequence);
         self.put_raw(key.as_bytes(), &encode_record(intent)?)
     }
 
+    /// Deletes the journal intent with the given sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store delete fails.
     pub fn delete_intent(&self, sequence: u64) -> Result<()> {
         let key = keys::txn_key(sequence);
         self.delete_raw(key.as_bytes())
     }
 
-    /// Verify the FeOxDB capabilities dhxpro relies on: exact-key put/get,
-    /// prefix iteration, CAS, delete and durable flush. The probe key is
-    /// removed before returning; a failure leaves a clear diagnostic.
+    /// Verify the `FeOxDB` capabilities `dhxpro` relies on: exact-key
+    /// put/get, prefix iteration, CAS, delete and durable flush. The probe
+    /// key is removed before returning; a failure leaves a clear diagnostic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any probe step fails.
     pub fn verify_capabilities(&self) -> Result<()> {
         let probe_key = "dhxpro:probe:v1:storage-check";
         let key = probe_key.as_bytes();

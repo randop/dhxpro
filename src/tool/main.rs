@@ -5,7 +5,7 @@
 //! readiness probes and smoke tests) lives here.
 //!
 //! Reservation commands, lease listing and `status` use the running service's
-//! local control socket when available. FeOxDB has no cross-process locking,
+//! local control socket when available. `FeOxDB` has no cross-process locking,
 //! so commands that must open the store take the same exclusive `<store>.lock`
 //! the service holds and only work while `dhxpro` is stopped.
 
@@ -45,10 +45,10 @@ enum Command {
     /// Parse and validate the configuration, then print a summary.
     ConfigCheck,
 
-    /// Check io_uring, storage, interfaces and state consistency.
+    /// Check `io_uring`, storage, interfaces and state consistency.
     Preflight,
 
-    /// Run persistent-storage and io_uring loopback smoke tests.
+    /// Run persistent-storage and `io_uring` loopback smoke tests.
     SmokeTest,
 
     /// Show the running service's pid, storage health and state counts.
@@ -73,6 +73,10 @@ enum Command {
     },
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "stderr is the intended operator-facing channel of this CLI"
+)]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -93,7 +97,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Status => utility::status(&cli.config),
         Command::Mac { address } => utility::mac(&address),
         Command::Reservation { command } => reservation::run(&cli.config, command),
-        Command::Lease { command } => lease::run(&cli.config, command),
+        Command::Lease { command } => lease::run(&cli.config, &command),
     }
 }
 

@@ -22,7 +22,10 @@ use crate::model::{
 use crate::storage::StateCoordinator;
 
 /// Add an enabled reservation. Fails if the MAC already has an entry for the
-/// subnet, or if the address is not safe to reserve.
+/// subnet, or if the address is not safe to reserve.///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn add(
     coordinator: &mut StateCoordinator,
     config: &Config,
@@ -75,6 +78,10 @@ pub fn add(
 
 /// Change the address (and optionally the hostname) of an existing
 /// reservation. The enabled/disabled state is preserved.
+///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn update(
     coordinator: &mut StateCoordinator,
     config: &Config,
@@ -154,6 +161,10 @@ pub fn update(
 }
 
 /// Re-enable a disabled reservation after re-validating its address.
+///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn enable(
     coordinator: &mut StateCoordinator,
     config: &Config,
@@ -200,6 +211,10 @@ pub fn enable(
 
 /// Disable a reservation without deleting it. Its IP-owner entry is removed so
 /// the address may be allocated dynamically again.
+///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn disable(
     coordinator: &mut StateCoordinator,
     mac: MacAddr,
@@ -243,6 +258,10 @@ pub fn disable(
 }
 
 /// Remove a reservation entry entirely.
+///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn remove(
     coordinator: &mut StateCoordinator,
     mac: MacAddr,
@@ -276,6 +295,10 @@ pub fn remove(
 }
 
 /// All reservation records, sorted by MAC for stable CLI output.
+///
+/// # Errors
+///
+/// Returns an error when the store fails or the input fails validation.
 pub fn list_reservations(coordinator: &StateCoordinator) -> Result<Vec<ReservationRecord>> {
     let mut records = coordinator.reservations()?;
     records.sort_by_key(|record| record.mac);
@@ -371,8 +394,7 @@ fn current_owner_generation(
     Ok(coordinator
         .owner(ip)?
         .filter(|owner| owner.mac == mac && owner.role == OwnerRole::Reservation)
-        .map(|owner| owner.generation)
-        .unwrap_or(0))
+        .map_or(0, |owner| owner.generation))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 ///
 /// The canonical textual representation is 12 lowercase hexadecimal
 /// characters without separators, e.g. `aabbccddeeff`. This form is used
-/// verbatim in the FeOxDB reservation and lease keys.
+/// verbatim in the `FeOxDB` reservation and lease keys.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MacAddr([u8; 6]);
 
@@ -22,12 +22,19 @@ impl Default for MacAddr {
 }
 
 impl MacAddr {
+    /// Number of octets in an Ethernet address.
     pub const LEN: usize = 6;
 
+    /// Builds an address from its six octets.
     pub const fn new(bytes: [u8; 6]) -> Self {
         Self(bytes)
     }
 
+    /// Builds an address from a slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Mac`] unless `bytes` has exactly six octets.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         let bytes: [u8; 6] = bytes.try_into().map_err(|_| Error::Mac {
             input: hex_lower(bytes),
@@ -39,6 +46,11 @@ impl MacAddr {
     /// Parse a MAC address from common textual forms:
     /// `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff` or
     /// `aabbccddeeff`. Parsing is case insensitive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Mac`] when the input is not one of the accepted
+    /// textual forms or does not contain exactly twelve hex digits.
     pub fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         let mut digits = String::with_capacity(12);
@@ -71,10 +83,12 @@ impl MacAddr {
         Ok(Self(bytes))
     }
 
+    /// Returns the octets as a fixed-size array reference.
     pub fn as_bytes(&self) -> &[u8; 6] {
         &self.0
     }
 
+    /// Returns the six octets by value.
     pub fn octets(&self) -> [u8; 6] {
         self.0
     }

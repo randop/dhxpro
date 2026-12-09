@@ -1,9 +1,16 @@
-//! DHCPv4 server state machine.
+//! `DHCPv4` server state machine.
 //!
 //! The server is transport agnostic: [`DhcpServer::handle_datagram`] consumes
-//! bytes plus receive metadata and returns outbound datagrams. The io_uring
+//! bytes plus receive metadata and returns outbound datagrams. The `io_uring`
 //! layer in [`crate::net`] is responsible for delivering and transmitting
 //! them. This separation keeps the protocol testable without privileges.
+//!
+//! Diagnostics go to stderr: this static musl build has no logging
+//! framework, and stderr is the intended operator-facing channel.
+#![expect(
+    clippy::print_stderr,
+    reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
+)]
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -17,7 +24,9 @@ use crate::error::{Error, Result};
 use crate::model::LeaseEntry;
 use crate::storage::{Clock, StateCoordinator, StoreHealth, StoreOptions};
 
+/// UDP port DHCP servers listen on.
 pub const DHCP_SERVER_PORT: u16 = 67;
+/// UDP port DHCP clients listen on.
 pub const DHCP_CLIENT_PORT: u16 = 68;
 
 /// Metadata captured by the receive path for one datagram.
@@ -31,27 +40,37 @@ pub struct Ingress {
     pub destination: Ipv4Addr,
     /// Local address selected by the kernel (`ipi_spec_dst`).
     pub local_address: Ipv4Addr,
+    /// Source address of the datagram.
     pub source: SocketAddrV4,
 }
 
+/// A reply datagram ready for the transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outbound {
     /// Send directly on a configured interface with a fixed source address.
     Direct {
+        /// Destination address of the reply.
         destination: Ipv4Addr,
+        /// Outgoing interface index.
         ifindex: u32,
+        /// Fixed source address of the reply.
         source: Ipv4Addr,
+        /// Encoded reply bytes.
         payload: Vec<u8>,
     },
     /// Send back to the relay agent (`giaddr:67`); the kernel selects the
     /// outgoing interface and source address.
     Relay {
+        /// Relay agent address.
         destination: Ipv4Addr,
+        /// Encoded reply bytes.
         payload: Vec<u8>,
     },
 }
 
 impl Outbound {
+    /// The encoded reply bytes.
     pub fn payload(&self) -> &[u8] {
         match self {
             Outbound::Direct { payload, .. } | Outbound::Relay { payload, .. } => payload,
@@ -67,6 +86,8 @@ enum RequestForm {
     Invalid,
 }
 
+/// The DHCP service state machine: configuration, store and clock.
+#[derive(Debug)]
 pub struct DhcpServer {
     config: Config,
     coordinator: StateCoordinator,
@@ -80,14 +101,23 @@ impl DhcpServer {
     /// Open persistent state and prepare the allocator cursors. This is the
     /// startup path of the `dhxpro` service; pending journal intents are replayed
     /// before this returns.
-    pub fn new(config: Config, store: StoreOptions) -> Result<Self> {
-        let coordinator = StateCoordinator::open(&store)?;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be opened, the system clock is
+    /// unusable, or the integrity check fails.
+    pub fn new(config: Config, store: &StoreOptions) -> Result<Self> {
+        let coordinator = StateCoordinator::open(store)?;
         let clock = Clock::system()?;
         Self::build(config, coordinator, clock)
     }
 
     /// Constructor used by tests and by callers that already opened storage
     /// (for example the preflight path).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the integrity check fails.
     pub fn with_store(config: Config, coordinator: StateCoordinator, clock: Clock) -> Result<Self> {
         Self::build(config, coordinator, clock)
     }
@@ -122,14 +152,17 @@ impl DhcpServer {
         })
     }
 
+    /// The immutable configuration.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
+    /// The current store health.
     pub fn health(&self) -> &StoreHealth {
         self.coordinator.health()
     }
 
+    /// The single-writer state coordinator.
     pub fn coordinator(&self) -> &StateCoordinator {
         &self.coordinator
     }
@@ -142,8 +175,12 @@ impl DhcpServer {
         (&mut self.coordinator, &self.config, now)
     }
 
-    /// Periodic work driven by the io_uring timer: expire stale bindings and
+    /// Periodic work driven by the `io_uring` timer: expire stale bindings and
     /// retry storage recovery after transient failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when expiry or recovery fails; the caller logs it.
     pub fn tick(&mut self) -> Result<()> {
         let now = self.clock.now();
         if !self.coordinator.is_healthy() {
@@ -202,7 +239,7 @@ impl DhcpServer {
             MessageType::Request => self.handle_request(&request, &subnet, ingress),
             MessageType::Decline => self.handle_decline(&request, &subnet),
             MessageType::Release => self.handle_release(&request, &subnet),
-            MessageType::Inform => self.handle_inform(&request, &subnet, ingress),
+            MessageType::Inform => inform_reply(&request, &subnet, ingress),
             other => {
                 eprintln!(
                     "dhxpro: ignoring unsupported message type {} from {}",
@@ -224,16 +261,14 @@ impl DhcpServer {
         // no direct DHCP subnet of its own, so the direct-interface allowlist
         // applies only to non-relayed traffic.
         if request.is_relayed() {
-            return match self.config.relay_subnet(request.giaddr) {
-                Some(subnet) => Some(subnet),
-                None => {
-                    eprintln!(
-                        "dhxpro: no configured subnet for relay giaddr {} (from {})",
-                        request.giaddr, ingress.source
-                    );
-                    None
-                }
-            };
+            if let Some(subnet) = self.config.relay_subnet(request.giaddr) {
+                return Some(subnet);
+            }
+            eprintln!(
+                "dhxpro: no configured subnet for relay giaddr {} (from {})",
+                request.giaddr, ingress.source
+            );
+            return None;
         }
 
         if !self
@@ -318,7 +353,7 @@ impl DhcpServer {
                     if offer.reserved { " (reserved)" } else { "" }
                 );
                 match dhcp::build_offer(request, subnet, offer.entry.ip) {
-                    Ok(payload) => vec![self.outbound(request, subnet, ingress, payload)],
+                    Ok(payload) => vec![outbound(request, subnet, ingress, payload)],
                     Err(error) => {
                         eprintln!("dhxpro: failed to build OFFER: {error}");
                         Vec::new()
@@ -392,16 +427,17 @@ impl DhcpServer {
         }
 
         let requested = match form {
-            RequestForm::Selecting => match request.requested_ip {
-                Some(ip) => ip,
-                None => {
+            RequestForm::Selecting => {
+                if let Some(ip) = request.requested_ip {
+                    ip
+                } else {
                     eprintln!(
                         "dhxpro: selecting REQUEST from {} has no requested address",
                         request.mac
                     );
                     return Vec::new();
                 }
-            },
+            }
             RequestForm::InitReboot => match request.requested_ip {
                 Some(ip) => ip,
                 None => return Vec::new(),
@@ -428,6 +464,20 @@ impl DhcpServer {
             };
         }
 
+        self.activate_and_ack(request, subnet, ingress, form, requested, now)
+    }
+
+    /// Activate the requested binding and build the ACK, or answer with a
+    /// NAK where the configuration allows it.
+    fn activate_and_ack(
+        &mut self,
+        request: &ParsedRequest,
+        subnet: &SubnetConfig,
+        ingress: &Ingress,
+        form: RequestForm,
+        requested: Ipv4Addr,
+        now: u64,
+    ) -> Vec<Outbound> {
         let commit = self.activate_binding(request, subnet, requested, now);
         let entry = match commit {
             Ok(entry) => entry,
@@ -467,7 +517,7 @@ impl DhcpServer {
 
         // The lease and IP-owner state have been durably flushed by the
         // coordinator at this point; only now may the ACK be built.
-        match dhcp::build_ack(request, subnet, entry.ip, true) {
+        match dhcp::build_ack(request, subnet, entry.ip, dhcp::LeaseOptions::Included) {
             Ok(payload) => {
                 eprintln!(
                     "dhxpro: {} {} subnet {:?} -> ACK {}",
@@ -476,7 +526,7 @@ impl DhcpServer {
                     subnet.id,
                     entry.ip
                 );
-                vec![self.outbound(request, subnet, ingress, payload)]
+                vec![outbound(request, subnet, ingress, payload)]
             }
             Err(error) => {
                 eprintln!("dhxpro: failed to build ACK: {error}");
@@ -624,35 +674,6 @@ impl DhcpServer {
         Vec::new()
     }
 
-    fn handle_inform(
-        &mut self,
-        request: &ParsedRequest,
-        subnet: &SubnetConfig,
-        ingress: &Ingress,
-    ) -> Vec<Outbound> {
-        if request.ciaddr.is_unspecified() {
-            eprintln!(
-                "dhxpro: ignoring INFORM from {} without ciaddr",
-                request.mac
-            );
-            return Vec::new();
-        }
-        if !subnet.contains(request.ciaddr) {
-            eprintln!(
-                "dhxpro: INFORM from {} claims {} outside subnet {:?}",
-                request.mac, request.ciaddr, subnet.id
-            );
-            return Vec::new();
-        }
-        match dhcp::build_ack(request, subnet, Ipv4Addr::UNSPECIFIED, false) {
-            Ok(payload) => vec![self.outbound(request, subnet, ingress, payload)],
-            Err(error) => {
-                eprintln!("dhxpro: failed to build INFORM ACK: {error}");
-                Vec::new()
-            }
-        }
-    }
-
     fn nak(
         &self,
         request: &ParsedRequest,
@@ -664,39 +685,74 @@ impl DhcpServer {
             return Vec::new();
         }
         match dhcp::build_nak(request, subnet, reason) {
-            Ok(payload) => vec![self.outbound(request, subnet, ingress, payload)],
+            Ok(payload) => vec![outbound(request, subnet, ingress, payload)],
             Err(error) => {
                 eprintln!("dhxpro: failed to build NAK: {error}");
                 Vec::new()
             }
         }
     }
+}
 
-    fn outbound(
-        &self,
-        request: &ParsedRequest,
-        subnet: &SubnetConfig,
-        ingress: &Ingress,
-        payload: Vec<u8>,
-    ) -> Outbound {
-        if request.is_relayed() {
-            return Outbound::Relay {
-                destination: request.giaddr,
-                payload,
-            };
-        }
-
-        let destination = if !request.ciaddr.is_unspecified() {
-            request.ciaddr
-        } else {
-            Ipv4Addr::BROADCAST
-        };
-
-        Outbound::Direct {
-            destination,
-            ifindex: ingress.ifindex,
-            source: subnet.server_identifier,
+/// Choose the destination address and sending mode for a reply.
+fn outbound(
+    request: &ParsedRequest,
+    subnet: &SubnetConfig,
+    ingress: &Ingress,
+    payload: Vec<u8>,
+) -> Outbound {
+    if request.is_relayed() {
+        return Outbound::Relay {
+            destination: request.giaddr,
             payload,
+        };
+    }
+
+    let destination = if request.ciaddr.is_unspecified() {
+        Ipv4Addr::BROADCAST
+    } else {
+        request.ciaddr
+    };
+
+    Outbound::Direct {
+        destination,
+        ifindex: ingress.ifindex,
+        source: subnet.server_identifier,
+        payload,
+    }
+}
+
+/// Answer a DHCPINFORM: same option set as an ACK, but no lease timing and
+/// no address assignment.
+fn inform_reply(
+    request: &ParsedRequest,
+    subnet: &SubnetConfig,
+    ingress: &Ingress,
+) -> Vec<Outbound> {
+    if request.ciaddr.is_unspecified() {
+        eprintln!(
+            "dhxpro: ignoring INFORM from {} without ciaddr",
+            request.mac
+        );
+        return Vec::new();
+    }
+    if !subnet.contains(request.ciaddr) {
+        eprintln!(
+            "dhxpro: INFORM from {} claims {} outside subnet {:?}",
+            request.mac, request.ciaddr, subnet.id
+        );
+        return Vec::new();
+    }
+    match dhcp::build_ack(
+        request,
+        subnet,
+        Ipv4Addr::UNSPECIFIED,
+        dhcp::LeaseOptions::Omitted,
+    ) {
+        Ok(payload) => vec![outbound(request, subnet, ingress, payload)],
+        Err(error) => {
+            eprintln!("dhxpro: failed to build INFORM ACK: {error}");
+            Vec::new()
         }
     }
 }
@@ -757,10 +813,12 @@ mod tests {
 
     fn option_ip(message: &Message, code: OptionCode) -> Ipv4Addr {
         match message.opts().get(code) {
-            Some(DhcpOption::ServerIdentifier(ip))
-            | Some(DhcpOption::RequestedIpAddress(ip))
-            | Some(DhcpOption::SubnetMask(ip))
-            | Some(DhcpOption::BroadcastAddr(ip)) => *ip,
+            Some(
+                DhcpOption::ServerIdentifier(ip)
+                | DhcpOption::RequestedIpAddress(ip)
+                | DhcpOption::SubnetMask(ip)
+                | DhcpOption::BroadcastAddr(ip),
+            ) => *ip,
             other => panic!("unexpected option {code:?}: {other:?}"),
         }
     }
@@ -877,7 +935,7 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 254),
             CLIENT_MAC,
         );
-        assert!(server.handle_datagram(&request, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&request, &ingress()), []);
         assert!(server
             .coordinator
             .lease(MacAddr::parse("aabbccddeeff").unwrap())
@@ -907,7 +965,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         match &replies[0] {
             Outbound::Direct { destination, .. } => {
-                assert_eq!(*destination, Ipv4Addr::BROADCAST)
+                assert_eq!(*destination, Ipv4Addr::BROADCAST);
             }
             other => panic!("expected broadcast NAK, got {other:?}"),
         }
@@ -948,7 +1006,7 @@ mod tests {
     fn renewal_for_an_unknown_binding_is_ignored() {
         let mut server = test_server();
         let renew = renew_request(Ipv4Addr::new(192, 168, 1, 42), CLIENT_MAC);
-        assert!(server.handle_datagram(&renew, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&renew, &ingress()), []);
     }
 
     #[test]
@@ -960,7 +1018,7 @@ mod tests {
         server.handle_datagram(&request, &ingress());
 
         let decline = decline(offered, Ipv4Addr::new(192, 168, 1, 1), CLIENT_MAC);
-        assert!(server.handle_datagram(&decline, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&decline, &ingress()), []);
 
         let lease = server
             .coordinator
@@ -990,7 +1048,7 @@ mod tests {
         server.handle_datagram(&request, &ingress());
 
         let release = release_with_server(offered, Some(Ipv4Addr::new(192, 168, 1, 2)), CLIENT_MAC);
-        assert!(server.handle_datagram(&release, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&release, &ingress()), []);
         assert!(server
             .coordinator
             .lease(MacAddr::parse("aabbccddeeff").unwrap())
@@ -1007,7 +1065,7 @@ mod tests {
         server.handle_datagram(&request, &ingress());
 
         let release = release(offered, CLIENT_MAC);
-        assert!(server.handle_datagram(&release, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&release, &ingress()), []);
         assert!(server
             .coordinator
             .lease(MacAddr::parse("aabbccddeeff").unwrap())
@@ -1044,7 +1102,7 @@ mod tests {
         assert_eq!(replies.len(), 1);
         match &replies[0] {
             Outbound::Relay { destination, .. } => {
-                assert_eq!(*destination, Ipv4Addr::new(10, 20, 0, 1))
+                assert_eq!(*destination, Ipv4Addr::new(10, 20, 0, 1));
             }
             other => panic!("expected relay reply, got {other:?}"),
         }
@@ -1065,7 +1123,7 @@ mod tests {
         let mut server = test_server();
         let replies =
             server.handle_datagram(&relayed_discover(Ipv4Addr::new(10, 20, 0, 99)), &ingress());
-        assert!(replies.is_empty());
+        assert_eq!(replies, []);
     }
 
     #[test]
@@ -1087,12 +1145,12 @@ mod tests {
         let mut server = test_server();
         let mut bad = ingress();
         bad.interface = "eth9".to_string();
-        assert!(server.handle_datagram(&discover(), &bad).is_empty());
+        assert_eq!(server.handle_datagram(&discover(), &bad), []);
     }
 
     #[test]
     fn broadcast_on_a_multi_subnet_interface_is_ambiguous() {
-        let yaml = r#"
+        let yaml = r"
 schema_version: 1
 storage: { path: /tmp/x.feox, file_size_mib: 8, max_memory_mib: 8, hash_bits: 12 }
 authoritative: true
@@ -1121,12 +1179,12 @@ subnets:
     offer_hold_seconds: 30
     decline_hold_seconds: 60
     allocation_strategy: incremental
-"#;
+";
         let config = Config::parse_str(yaml).unwrap();
         let mut server = server_with_config(config);
         let mut ambiguous = ingress();
         ambiguous.local_address = Ipv4Addr::UNSPECIFIED;
-        assert!(server.handle_datagram(&discover(), &ambiguous).is_empty());
+        assert_eq!(server.handle_datagram(&discover(), &ambiguous), []);
         // The local address resolves the scope.
         let mut resolved = ingress();
         resolved.local_address = Ipv4Addr::new(192, 168, 2, 1);
@@ -1192,11 +1250,11 @@ subnets:
     fn storage_failure_produces_no_offer() {
         let mut server = test_server();
         server.coordinator.inject_fault(Fault::FailIntentFlush);
-        assert!(server.handle_datagram(&discover(), &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&discover(), &ingress()), []);
         assert!(!server.coordinator.is_healthy());
         // While unhealthy, even a valid request must not be acknowledged.
         server.clock.set(1001);
-        assert!(server.handle_datagram(&discover(), &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&discover(), &ingress()), []);
     }
 
     #[test]
@@ -1242,14 +1300,14 @@ subnets:
         let config = Config::parse_str(&yaml).unwrap();
         let mut server = server_with_config(config);
         let request = init_reboot_request(Ipv4Addr::new(192, 168, 1, 42), CLIENT_MAC);
-        assert!(server.handle_datagram(&request, &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&request, &ingress()), []);
     }
 
     #[test]
     fn tick_expires_offers_and_restores_health() {
         let mut server = test_server();
         server.coordinator.inject_fault(Fault::FailIntentFlush);
-        assert!(server.handle_datagram(&discover(), &ingress()).is_empty());
+        assert_eq!(server.handle_datagram(&discover(), &ingress()), []);
         assert!(!server.coordinator.is_healthy());
         server.clock.set(2000);
         server.tick().unwrap();

@@ -4,7 +4,7 @@
 //! lists them; it never mutates lease state. When `dhxpro` is running the
 //! listing streams from its control socket, exactly like `reservation list`.
 //! Otherwise the tool takes the same exclusive store lock as the service and
-//! reads FeOxDB directly.
+//! reads `FeOxDB` directly.
 //!
 //! Unlike reservations, leases are not sorted. Both backends stream bounded
 //! pages in store key order so the first rows appear quickly and peak memory
@@ -25,12 +25,12 @@ use crate::format;
 use crate::listing;
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// List every stored lease entry.
     List,
 }
 
-pub fn run(config_path: &Path, command: Command) -> Result<()> {
+pub(crate) fn run(config_path: &Path, command: &Command) -> Result<()> {
     match command {
         Command::List => list(config_path),
     }
@@ -83,7 +83,7 @@ fn format_listing(records: &[LeaseRecord]) -> String {
     if rows.is_empty() {
         return "no leases".to_string();
     }
-    std::iter::once(listing_header().to_string())
+    std::iter::once(listing_header())
         .chain(rows)
         .collect::<Vec<_>>()
         .join("\n")
@@ -127,6 +127,7 @@ fn lease_state_name(state: LeaseState) -> &'static str {
         LeaseState::Offered => "offered",
         LeaseState::Active => "active",
         LeaseState::Declined => "declined",
+        _ => "unknown",
     }
 }
 

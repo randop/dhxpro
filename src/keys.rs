@@ -1,4 +1,4 @@
-//! Canonical FeOxDB key formats.
+//! Canonical `FeOxDB` key formats.
 //!
 //! MAC-keyed reservation and lease keys contain only the normalized MAC
 //! address. Subnet scope is a field inside the versioned value
@@ -8,20 +8,27 @@ use std::net::Ipv4Addr;
 
 use crate::mac::MacAddr;
 
+/// Key prefix for MAC-keyed reservation records.
 pub const RESERVATION_PREFIX: &str = "dhxpro:reservation:v1:";
+/// Key prefix for MAC-keyed lease records.
 pub const LEASE_PREFIX: &str = "dhxpro:lease:v1:";
+/// Key prefix for IPv4 ownership records.
 pub const IP_OWNER_PREFIX: &str = "dhxpro:ip-owner:v1:";
+/// Key prefix for subnet definition records.
 pub const SUBNET_PREFIX: &str = "dhxpro:subnet:v1:";
+/// Key prefix for redo-journal transaction records.
 pub const TXN_PREFIX: &str = "dhxpro:txn:v1:";
 
 /// Width of the zero-padded journal sequence so that lexicographic order in
 /// the store matches numeric order.
 const TXN_SEQUENCE_WIDTH: usize = 20;
 
+/// Builds the reservation key for a client MAC.
 pub fn reservation_key(mac: MacAddr) -> String {
     format!("{RESERVATION_PREFIX}{}", mac.to_hex())
 }
 
+/// Builds the lease key for a client MAC.
 pub fn lease_key(mac: MacAddr) -> String {
     format!("{LEASE_PREFIX}{}", mac.to_hex())
 }
@@ -31,10 +38,12 @@ pub fn ip_owner_key(ip: Ipv4Addr) -> String {
     format!("{IP_OWNER_PREFIX}{ip}")
 }
 
+/// Builds the subnet definition key for a subnet identifier.
 pub fn subnet_key(subnet_id: &str) -> String {
     format!("{SUBNET_PREFIX}{subnet_id}")
 }
 
+/// Builds the zero-padded journal key for a transaction sequence number.
 pub fn txn_key(sequence: u64) -> String {
     format!("{TXN_PREFIX}{sequence:0TXN_SEQUENCE_WIDTH$}")
 }
@@ -67,11 +76,12 @@ pub fn prefix_end(prefix: &str) -> Vec<u8> {
     vec![0xff; 512]
 }
 
-/// Scan bounds `(start, end)` for an inclusive FeOxDB range query.
+/// Scan bounds `(start, end)` for an inclusive `FeOxDB` range query.
 pub fn prefix_bounds(prefix: &str) -> (Vec<u8>, Vec<u8>) {
     (prefix.as_bytes().to_vec(), prefix_end(prefix))
 }
 
+/// Returns true when the key belongs to this crate (`dhxpro:` namespace).
 pub fn is_dhxpro_key(key: &[u8]) -> bool {
     key.starts_with(b"dhxpro:")
 }

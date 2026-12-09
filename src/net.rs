@@ -1,4 +1,4 @@
-//! io_uring DHCP transport.
+//! `io_uring` DHCP transport.
 //!
 //! All DHCP receive and send operations go through `io_uring`
 //! (`IORING_OP_RECVMSG` / `IORING_OP_SENDMSG`). There is no
@@ -39,21 +39,43 @@ extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
 
 /// Install SIGINT/SIGTERM handlers that merely set a flag. The event loop
 /// notices it on the next timer completion (at most one second).
+///
+/// # Errors
+///
+/// Returns an error when either signal cannot be registered.
 pub fn install_signal_handlers() -> Result<()> {
-    unsafe {
-        let mut action: libc::sigaction = zeroed();
-        action.sa_sigaction = on_shutdown_signal as *const () as usize;
-        action.sa_flags = 0;
-        libc::sigemptyset(&mut action.sa_mask);
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
-                return Err(Error::Io(io::Error::last_os_error()));
-            }
+    // SAFETY: `sigaction` is a plain C struct; the all-zero byte pattern is a
+    // valid value for every field on Linux.
+    let mut action: libc::sigaction = unsafe { zeroed() };
+    // SAFETY: `sigemptyset` only writes through the mask pointer, which
+    // points into `action`, and reads nothing else.
+    unsafe { libc::sigemptyset(std::ptr::from_mut(&mut action.sa_mask)) };
+    #[expect(
+        clippy::as_conversions,
+        reason = "libc models `sa_sigaction` as `usize`; no safe fn-pointer-to-integer conversion exists"
+    )]
+    let handler = on_shutdown_signal as *const () as usize;
+    action.sa_sigaction = handler;
+    action.sa_flags = 0;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: `action` is fully initialized and only read during the call.
+        if unsafe { libc::sigaction(signal, std::ptr::from_ref(&action), std::ptr::null_mut()) }
+            != 0
+        {
+            return Err(Error::Io(io::Error::last_os_error()));
         }
     }
     Ok(())
 }
 
+/// `size_of::<T>()` narrowed to a `socklen_t` without a silent cast. Sizes of
+/// kernel structures always fit `u32`; the fallback only guards against
+/// hypothetical future layouts.
+fn socklen<T>() -> libc::socklen_t {
+    u32::try_from(size_of::<T>()).unwrap_or(u32::MAX)
+}
+
+/// True once a SIGINT or SIGTERM has been delivered.
 pub fn shutdown_requested() -> bool {
     SHUTDOWN.load(Ordering::Relaxed)
 }
@@ -67,15 +89,15 @@ fn lock_server(server: &Mutex<DhcpServer>) -> Result<MutexGuard<'_, DhcpServer>>
         .map_err(|_| Error::state("server state lock is poisoned"))
 }
 
-/// Map io_uring setup/submit errors to an actionable startup diagnostic.
-fn ring_startup_error(context: &str, error: io::Error) -> Error {
+/// Map `io_uring` setup/submit errors to an actionable startup diagnostic.
+fn ring_startup_error(context: &str, error: &io::Error) -> Error {
     let hint = match error.raw_os_error() {
         Some(libc::ENOSYS) => " (the kernel does not implement io_uring; enable CONFIG_IO_URING)",
-        Some(libc::EPERM) | Some(libc::EACCES) => {
+        Some(libc::EPERM | libc::EACCES) => {
             " (io_uring is blocked by seccomp/permissions; check the container or firmware policy)"
         }
         Some(libc::ENOMEM) => " (not enough memory for the io_uring rings)",
-        Some(libc::EMFILE) | Some(libc::ENFILE) => " (file descriptor limit reached)",
+        Some(libc::EMFILE | libc::ENFILE) => " (file descriptor limit reached)",
         _ => "",
     };
     Error::IoUringUnavailable(format!("{context}: {error}{hint}"))
@@ -86,7 +108,7 @@ fn probe_required_operations(ring: &IoUring) -> Result<()> {
     let mut probe = Probe::new();
     ring.submitter()
         .register_probe(&mut probe)
-        .map_err(|error| ring_startup_error("IORING_REGISTER_PROBE failed", error))?;
+        .map_err(|error| ring_startup_error("IORING_REGISTER_PROBE failed", &error))?;
     for (name, code) in [
         ("IORING_OP_RECVMSG", opcode::RecvMsg::CODE),
         ("IORING_OP_SENDMSG", opcode::SendMsg::CODE),
@@ -105,6 +127,8 @@ fn probe_required_operations(ring: &IoUring) -> Result<()> {
 }
 
 fn create_udp_socket(bind_port: u16) -> Result<RawFd> {
+    // SAFETY: plain libc call; arguments are constants and the returned fd
+    // is checked immediately.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(Error::Io(io::Error::last_os_error()));
@@ -120,6 +144,8 @@ fn create_udp_socket(bind_port: u16) -> Result<RawFd> {
     })();
 
     if let Err(error) = setup {
+        // SAFETY: `fd` is the open descriptor created above; closing it once
+        // here is the only release path on failure.
         unsafe { libc::close(fd) };
         return Err(Error::net(format!(
             "failed to configure UDP socket port {bind_port}: {error}"
@@ -134,13 +160,15 @@ fn set_sockopt_int(
     name: libc::c_int,
     value: libc::c_int,
 ) -> io::Result<()> {
+    // SAFETY: setsockopt reads `value` through the pointer only during the
+    // call; the pointer is derived from a live local.
     let rc = unsafe {
         libc::setsockopt(
             fd,
             level,
             name,
-            &value as *const _ as *const libc::c_void,
-            size_of::<libc::c_int>() as libc::socklen_t,
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
+            socklen::<libc::c_int>(),
         )
     };
     if rc != 0 {
@@ -151,11 +179,13 @@ fn set_sockopt_int(
 
 fn bind_udp(fd: RawFd, address: Ipv4Addr, port: u16) -> io::Result<()> {
     let addr = sockaddr_in(address, port);
+    // SAFETY: bind reads `addr` only during the call; the pointer is derived
+    // from a live local and the length matches its type.
     let rc = unsafe {
         libc::bind(
             fd,
-            &addr as *const _ as *const libc::sockaddr,
-            size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            std::ptr::from_ref(&addr).cast::<libc::sockaddr>(),
+            socklen::<libc::sockaddr_in>(),
         )
     };
     if rc != 0 {
@@ -166,7 +196,7 @@ fn bind_udp(fd: RawFd, address: Ipv4Addr, port: u16) -> io::Result<()> {
 
 fn sockaddr_in(address: Ipv4Addr, port: u16) -> libc::sockaddr_in {
     libc::sockaddr_in {
-        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).unwrap_or(0),
         sin_port: port.to_be(),
         sin_addr: libc::in_addr {
             s_addr: u32::from(address).to_be(),
@@ -176,9 +206,18 @@ fn sockaddr_in(address: Ipv4Addr, port: u16) -> libc::sockaddr_in {
 }
 
 fn socket_port(fd: RawFd) -> io::Result<u16> {
+    // SAFETY: the all-zero byte pattern is a valid `sockaddr_in` on Linux.
     let mut addr: libc::sockaddr_in = unsafe { zeroed() };
-    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let rc = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
+    let mut len = socklen::<libc::sockaddr_in>();
+    // SAFETY: getsockname writes only within `addr`/`len`, which point at
+    // locals, and only during the call.
+    let rc = unsafe {
+        libc::getsockname(
+            fd,
+            std::ptr::from_mut(&mut addr).cast::<libc::sockaddr>(),
+            std::ptr::from_mut(&mut len),
+        )
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -190,7 +229,9 @@ fn interface_name(ifindex: u32) -> Option<String> {
         return None;
     }
     let mut buffer = [0u8; libc::IF_NAMESIZE + 1];
-    let rc = unsafe { libc::if_indextoname(ifindex, buffer.as_mut_ptr() as *mut libc::c_char) };
+    // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes into
+    // `buffer`, which holds IF_NAMESIZE + 1 bytes; it reads only `ifindex`.
+    let rc = unsafe { libc::if_indextoname(ifindex, buffer.as_mut_ptr().cast::<libc::c_char>()) };
     if rc.is_null() {
         return None;
     }
@@ -219,27 +260,40 @@ impl ReceiveBuffers {
         Self {
             data: Box::new([0u8; RX_BUFFER_LEN]),
             control: Box::new([0u64; 32]),
+            // SAFETY: the all-zero byte pattern is a valid `sockaddr_storage`.
             name: Box::new(unsafe { zeroed() }),
             iov: Box::new(libc::iovec {
                 iov_base: std::ptr::null_mut(),
                 iov_len: 0,
             }),
+            // SAFETY: the all-zero byte pattern is a valid `msghdr`.
             msghdr: Box::new(unsafe { zeroed() }),
         }
     }
 
     fn prepare(&mut self) {
         self.control.fill(0);
+        // SAFETY: the all-zero byte pattern is a valid `sockaddr_storage`.
         *self.name = unsafe { zeroed() };
-        self.iov.iov_base = self.data.as_mut_ptr() as *mut libc::c_void;
+        self.iov.iov_base = self.data.as_mut_ptr().cast::<libc::c_void>();
         self.iov.iov_len = RX_BUFFER_LEN;
         let msghdr = &mut *self.msghdr;
-        msghdr.msg_name = &mut *self.name as *mut libc::sockaddr_storage as *mut libc::c_void;
-        msghdr.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        msghdr.msg_iov = self.iov.as_mut() as *mut libc::iovec;
+        msghdr.msg_name = std::ptr::from_mut(&mut *self.name).cast::<libc::c_void>();
+        msghdr.msg_namelen = socklen::<libc::sockaddr_storage>();
+        msghdr.msg_iov = std::ptr::from_mut(&mut *self.iov);
         msghdr.msg_iovlen = 1;
-        msghdr.msg_control = self.control.as_mut_ptr() as *mut libc::c_void;
-        msghdr.msg_controllen = std::mem::size_of_val(&*self.control) as _;
+        msghdr.msg_control = self.control.as_mut_ptr().cast::<libc::c_void>();
+        let control_len = std::mem::size_of_val(&*self.control);
+        // These libc ABIs use socklen_t for msg_controllen instead of size_t.
+        #[cfg(any(
+            target_env = "musl",
+            target_env = "ohos",
+            all(target_env = "uclibc", target_arch = "arm")
+        ))]
+        let control_len = control_len
+            .try_into()
+            .expect("receive control buffer length fits msg_controllen");
+        msghdr.msg_controllen = control_len;
         msghdr.msg_flags = 0;
     }
 }
@@ -283,38 +337,70 @@ impl SendOp {
         let payload: Box<[u8]> = payload.clone().into_boxed_slice();
         let name = Box::new(sockaddr_in(destination, port));
         let mut iov = Box::new(libc::iovec {
-            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_base: payload.as_ptr().cast::<libc::c_void>().cast_mut(),
             iov_len: payload.len(),
         });
-        iov.iov_base = payload.as_ptr() as *mut libc::c_void;
 
-        let pktinfo_size = size_of::<libc::in_pktinfo>();
-        let control_len = unsafe { libc::CMSG_SPACE(pktinfo_size as libc::c_uint) as usize };
+        let pktinfo_len = u32::try_from(size_of::<libc::in_pktinfo>()).unwrap_or(u32::MAX);
+        // SAFETY: `CMSG_SPACE` is a pure size computation from the libc crate.
+        let control_len =
+            usize::try_from(unsafe { libc::CMSG_SPACE(pktinfo_len) }).unwrap_or(usize::MAX);
         let control_words = control_len.div_ceil(size_of::<usize>());
         let mut control: Box<[usize]> = vec![0usize; control_words].into_boxed_slice();
         let mut msg_control = std::ptr::null_mut();
         let mut msg_controllen = 0;
 
         if let Some(source) = source {
+            // SAFETY: `CMSG_LEN` is a pure size computation from the libc crate.
+            let cmsg_len =
+                usize::try_from(unsafe { libc::CMSG_LEN(pktinfo_len) }).unwrap_or(usize::MAX);
+            // These libc ABIs use socklen_t for cmsg_len instead of size_t.
+            #[cfg(any(
+                target_env = "musl",
+                target_env = "ohos",
+                all(target_env = "uclibc", target_arch = "arm")
+            ))]
+            let cmsg_len = cmsg_len
+                .try_into()
+                .expect("control message length fits cmsg_len");
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "writing the cmsghdr and in_pktinfo is one logical control-message setup"
+            )]
+            // SAFETY: `control` holds at least CMSG_SPACE(in_pktinfo) bytes
+            // (rounded up to whole words), so the header and in_pktinfo writes
+            // stay inside the allocation. The allocation is owned by this
+            // SendOp and stays alive until the completion is reaped.
             unsafe {
-                let cmsg = control.as_mut_ptr() as *mut libc::cmsghdr;
+                let cmsg = control.as_mut_ptr().cast::<libc::cmsghdr>();
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(pktinfo_size as libc::c_uint) as _;
-                let info = libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo;
-                (*info).ipi_ifindex = ifindex as libc::c_int;
+                (*cmsg).cmsg_len = cmsg_len;
+                let info = libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>();
+                (*info).ipi_ifindex = libc::c_int::try_from(ifindex).unwrap_or(0);
                 (*info).ipi_spec_dst = libc::in_addr {
                     s_addr: u32::from(source).to_be(),
                 };
                 (*info).ipi_addr = libc::in_addr { s_addr: 0 };
             }
-            msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg_controllen = control_len as _;
+            msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+            // These libc ABIs use socklen_t for msg_controllen instead of size_t.
+            #[cfg(any(
+                target_env = "musl",
+                target_env = "ohos",
+                all(target_env = "uclibc", target_arch = "arm")
+            ))]
+            let control_len = control_len
+                .try_into()
+                .expect("send control buffer length fits msg_controllen");
+            msg_controllen = control_len;
         }
         let msghdr = Box::new(libc::msghdr {
-            msg_name: name.as_ref() as *const _ as *mut libc::c_void,
-            msg_namelen: size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            msg_iov: iov.as_mut() as *mut libc::iovec,
+            msg_name: std::ptr::from_ref(name.as_ref())
+                .cast::<libc::c_void>()
+                .cast_mut(),
+            msg_namelen: socklen::<libc::sockaddr_in>(),
+            msg_iov: std::ptr::from_mut(&mut *iov),
             msg_iovlen: 1,
             msg_control,
             msg_controllen,
@@ -335,6 +421,11 @@ impl SendOp {
     }
 }
 
+/// The DHCP server transport: one UDP socket plus one `io_uring` instance.
+///
+/// Receive buffers are stable boxed allocations whose addresses are handed
+/// to the kernel; they are never moved or released while an operation is in
+/// flight.
 pub struct UdpDhcpSocket {
     fd: RawFd,
     ring: IoUring,
@@ -347,16 +438,20 @@ pub struct UdpDhcpSocket {
 }
 
 impl UdpDhcpSocket {
-    /// Bind the DHCP server socket and prepare the io_uring instance. Fails
-    /// with a clear diagnostic when io_uring or a required opcode is
+    /// Bind the DHCP server socket and prepare the `io_uring` instance. Fails
+    /// with a clear diagnostic when `io_uring` or a required opcode is
     /// unavailable; there is no fallback backend.
+    /// # Errors
+    ///
+    /// Returns an error when the `io_uring` instance cannot be created, a
+    /// required opcode is missing, or the UDP socket cannot be bound.
     pub fn bind_dhcp() -> Result<Self> {
         Self::bind(DHCP_SERVER_PORT)
     }
 
     fn bind(port: u16) -> Result<Self> {
         let ring = IoUring::new(64)
-            .map_err(|error| ring_startup_error("failed to create io_uring instance", error))?;
+            .map_err(|error| ring_startup_error("failed to create io_uring instance", &error))?;
         probe_required_operations(&ring)?;
         let fd = create_udp_socket(port)?;
         Ok(Self {
@@ -371,22 +466,35 @@ impl UdpDhcpSocket {
         })
     }
 
+    /// The local UDP port the socket is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `getsockname` fails.
     pub fn local_port(&self) -> Result<u16> {
         socket_port(self.fd).map_err(Error::Io)
     }
 
     /// Completion-driven event loop. All receives, sends, timers and
-    /// cancellations are io_uring operations.
+    /// cancellations are `io_uring` operations.
     ///
     /// The server state is shared with the control-channel thread, so it is
     /// locked only while completions are processed. The loop never holds the
     /// lock while waiting in the ring, which keeps `dhxtool` responsive.
+    /// # Errors
+    ///
+    /// Returns an error when a ring wait or a receive completion fails
+    /// unrecoverably.
     pub fn run(&mut self, server: &Mutex<DhcpServer>) -> Result<()> {
         let result = self.run_loop(server);
         self.cancel_and_drain();
         result
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     fn run_loop(&mut self, server: &Mutex<DhcpServer>) -> Result<()> {
         eprintln!(
             "dhxpro: serving DHCP on UDP port {} via io_uring",
@@ -455,9 +563,11 @@ impl UdpDhcpSocket {
 
     fn arm_receive(&mut self) -> Result<()> {
         self.rx.prepare();
-        let entry = opcode::RecvMsg::new(Fd(self.fd), self.rx.msghdr.as_mut() as *mut _)
+        let entry = opcode::RecvMsg::new(Fd(self.fd), std::ptr::from_mut(&mut *self.rx.msghdr))
             .build()
             .user_data(USER_DATA_RECV);
+        // SAFETY: the entry borrows `self.rx`, which stays owned (and alive)
+        // until the completion is reaped or cancelled.
         unsafe {
             self.ring
                 .submission()
@@ -470,9 +580,11 @@ impl UdpDhcpSocket {
 
     fn arm_timer(&mut self) -> Result<()> {
         *self.timer = Timespec::new().sec(TIMER_INTERVAL_SECONDS);
-        let entry = opcode::Timeout::new(self.timer.as_ref() as *const _)
+        let entry = opcode::Timeout::new(std::ptr::from_ref(&*self.timer))
             .build()
             .user_data(USER_DATA_TIMER);
+        // SAFETY: the timer entry borrows `self.timer`, which stays owned (and
+        // alive) until its completion is reaped or cancelled.
         unsafe {
             self.ring
                 .submission()
@@ -483,6 +595,10 @@ impl UdpDhcpSocket {
         Ok(())
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     fn handle_receive(&mut self, result: i32, server: &mut DhcpServer) -> Result<()> {
         if result < 0 {
             let error = io::Error::from_raw_os_error(-result);
@@ -499,7 +615,8 @@ impl UdpDhcpSocket {
             return Ok(());
         }
 
-        let length = result as usize;
+        let length = usize::try_from(result)
+            .map_err(|_| Error::net("kernel reported an impossible datagram length"))?;
         if length > RX_BUFFER_LEN {
             eprintln!("dhxpro: dropping oversized DHCP datagram ({length} bytes)");
             return Ok(());
@@ -527,13 +644,18 @@ impl UdpDhcpSocket {
         Ok(())
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     fn submit_send(&mut self, outbound: &Outbound) -> Result<()> {
         if self.tx.len() >= TX_INFLIGHT_LIMIT {
             eprintln!(
                 "dhxpro: send queue full; dropping reply to {}",
                 match outbound {
-                    Outbound::Direct { destination, .. } => destination.to_string(),
-                    Outbound::Relay { destination, .. } => destination.to_string(),
+                    Outbound::Direct { destination, .. } | Outbound::Relay { destination, .. } => {
+                        destination
+                    }
                 }
             );
             return Ok(());
@@ -541,9 +663,11 @@ impl UdpDhcpSocket {
         let id = self.next_tx_id;
         self.next_tx_id = self.next_tx_id.wrapping_add(1);
         let op = SendOp::new(outbound);
-        let entry = opcode::SendMsg::new(Fd(self.fd), op.msghdr.as_ref() as *const _)
+        let entry = opcode::SendMsg::new(Fd(self.fd), std::ptr::from_ref(&*op.msghdr))
             .build()
             .user_data(id);
+        // SAFETY: the entry borrows `op`, which is stored in `self.tx` and
+        // stays alive until its completion is reaped.
         unsafe {
             self.ring
                 .submission()
@@ -554,6 +678,10 @@ impl UdpDhcpSocket {
         Ok(())
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     fn handle_send_completion(&mut self, user_data: u64, result: i32) {
         let Some(op) = self.tx.remove(&user_data) else {
             return;
@@ -563,7 +691,7 @@ impl UdpDhcpSocket {
                 "dhxpro: DHCP send failed: {}",
                 io::Error::from_raw_os_error(-result)
             );
-        } else if result as usize != op.len() {
+        } else if usize::try_from(result).unwrap_or(0) != op.len() {
             eprintln!("dhxpro: short DHCP send: {} of {} bytes", result, op.len());
         }
     }
@@ -588,7 +716,9 @@ impl UdpDhcpSocket {
         for (index, target) in pending.iter().copied().enumerate() {
             let entry = opcode::AsyncCancel::new(target)
                 .build()
-                .user_data(USER_DATA_CANCEL_BASE | index as u64);
+                .user_data(USER_DATA_CANCEL_BASE | u64::try_from(index).unwrap_or(0));
+            // SAFETY: the cancellation entry references only `target`'s
+            // user-data value; it keeps no pointers into this struct alive.
             unsafe {
                 if self.ring.submission().push(&entry).is_err() {
                     break;
@@ -621,11 +751,34 @@ impl UdpDhcpSocket {
     }
 }
 
+impl std::fmt::Debug for ReceiveBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiveBuffers")
+            .field("data_len", &self.data.len())
+            .field("control_words", &self.control.len())
+            .field("prepared_iov_len", &self.iov.iov_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for UdpDhcpSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpDhcpSocket")
+            .field("fd", &self.fd)
+            .field("local_port", &socket_port(self.fd).ok())
+            .field("recv_armed", &self.recv_armed)
+            .field("timer_armed", &self.timer_armed)
+            .field("pending_sends", &self.tx.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for UdpDhcpSocket {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
+        // SAFETY: `self.fd` is the descriptor owned by this socket and is
+        // closed exactly once here; `cancel_and_drain` has already released
+        // every pending operation.
+        unsafe { libc::close(self.fd) };
     }
 }
 
@@ -641,13 +794,24 @@ fn parse_ingress(
     let mut local_address = Ipv4Addr::UNSPECIFIED;
     let mut found = false;
 
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "walking the ancillary-data list is one logical parsing unit"
+    )]
+    // SAFETY: the loop only reads within the control buffer described by
+    // `msghdr`, and every cmsg pointer comes from CMSG_FIRSTHDR/CMSG_NXTHDR
+    // for that buffer. The buffer is owned by the caller's receive buffers
+    // and outlives this function.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(msghdr);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
-                let info = libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo;
-                let info = std::ptr::read_unaligned(info);
-                ifindex = info.ipi_ifindex as u32;
+                let info = std::ptr::read_unaligned(
+                    libc::CMSG_DATA(cmsg)
+                        .cast::<libc::in_pktinfo>()
+                        .cast_const(),
+                );
+                ifindex = u32::try_from(info.ipi_ifindex).unwrap_or(0);
                 destination = Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr));
                 local_address = Ipv4Addr::from(u32::from_be(info.ipi_spec_dst.s_addr));
                 found = true;
@@ -673,133 +837,176 @@ fn parse_ingress(
 }
 
 fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddrV4> {
-    if storage.ss_family != libc::AF_INET as libc::sa_family_t {
+    let inet_family = libc::sa_family_t::try_from(libc::AF_INET).unwrap_or(0);
+    if storage.ss_family != inet_family {
         return None;
     }
-    let addr = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+    // SAFETY: the family was just checked to be AF_INET, so the storage
+    // holds a sockaddr_in; the borrow lives only for the reads below.
+    let addr = unsafe { &*std::ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
     Some(SocketAddrV4::new(
         Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
         u16::from_be(addr.sin_port),
     ))
 }
 
-/// Probe io_uring UDP receive/send plus `IP_PKTINFO` on the running kernel.
+/// Probe `io_uring` UDP receive/send plus `IP_PKTINFO` on the running kernel.
 ///
 /// This is used by `dhxtool smoke-test` on the target. It performs one loopback
-/// exchange entirely through io_uring.
+/// exchange entirely through `io_uring`.
+///
+/// # Errors
+///
+/// Returns an error when `io_uring` or a required opcode is unavailable, or
+/// when the loopback exchange fails.
 pub fn io_uring_smoke_test() -> Result<()> {
     let mut ring = IoUring::new(8)
-        .map_err(|error| ring_startup_error("failed to create io_uring instance", error))?;
+        .map_err(|error| ring_startup_error("failed to create io_uring instance", &error))?;
     probe_required_operations(&ring)?;
 
     let receiver = create_udp_socket(0)?;
     let sender = create_udp_socket(0)?;
-    let result = (|| -> Result<()> {
-        let port = socket_port(receiver).map_err(Error::Io)?;
-        let payload = b"dhxpro io_uring smoke test";
-        let destination = sockaddr_in(Ipv4Addr::LOCALHOST, port);
+    let result = smoke_exchange(&mut ring, receiver, sender);
 
-        let mut rx = ReceiveBuffers::new();
-        rx.prepare();
-        let recv_entry = opcode::RecvMsg::new(Fd(receiver), rx.msghdr.as_mut() as *mut _)
-            .build()
-            .user_data(USER_DATA_RECV);
-        unsafe {
-            ring.submission()
-                .push(&recv_entry)
-                .map_err(|error| Error::net(format!("submission queue full: {error}")))?;
-        }
+    // SAFETY: `receiver` is an open descriptor closed exactly once here.
+    unsafe { libc::close(receiver) };
+    // SAFETY: `sender` is an open descriptor closed exactly once here.
+    unsafe { libc::close(sender) };
+    result
+}
 
-        let mut iov = libc::iovec {
-            iov_base: payload.as_ptr() as *mut libc::c_void,
-            iov_len: payload.len(),
-        };
-        let msghdr = libc::msghdr {
-            msg_name: &destination as *const _ as *mut libc::c_void,
-            msg_namelen: size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: std::ptr::null_mut(),
-            msg_controllen: 0,
-            msg_flags: 0,
-        };
-        let send_entry = opcode::SendMsg::new(Fd(sender), &msghdr as *const _)
-            .build()
-            .user_data(USER_DATA_TX_BASE);
-        unsafe {
-            ring.submission()
-                .push(&send_entry)
-                .map_err(|error| Error::net(format!("submission queue full: {error}")))?;
-        }
+/// One loopback exchange through `io_uring`: submit RECVMSG on the receiver
+/// and SENDMSG on the sender, then wait for both completions and verify the
+/// received payload and `IP_PKTINFO` metadata.
+///
+/// # Errors
+///
+/// Returns an error when a submission, wait or completion fails, or when the
+/// received payload or ancillary data does not match expectations.
+fn smoke_exchange(ring: &mut IoUring, receiver: RawFd, sender: RawFd) -> Result<()> {
+    let port = socket_port(receiver).map_err(Error::Io)?;
+    let payload = b"dhxpro io_uring smoke test";
+    let destination = sockaddr_in(Ipv4Addr::LOCALHOST, port);
 
-        let mut received = 0;
-        let mut sent = 0;
-        while received == 0 || sent == 0 {
-            ring.submit_and_wait(1)
-                .map_err(|error| Error::net(format!("submit_and_wait failed: {error}")))?;
-            let mut completion = ring.completion();
-            completion.sync();
-            for cqe in &mut completion {
-                let user_data = cqe.user_data();
-                let result = cqe.result();
-                if result < 0 {
+    let mut rx = ReceiveBuffers::new();
+    rx.prepare();
+    let recv_entry = opcode::RecvMsg::new(Fd(receiver), std::ptr::from_mut(&mut *rx.msghdr))
+        .build()
+        .user_data(USER_DATA_RECV);
+    // SAFETY: the entry borrows `rx`, which stays alive until the
+    // completion is reaped below.
+    unsafe {
+        ring.submission()
+            .push(&recv_entry)
+            .map_err(|error| Error::net(format!("submission queue full: {error}")))?;
+    }
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast::<libc::c_void>().cast_mut(),
+        iov_len: payload.len(),
+    };
+    let msghdr = libc::msghdr {
+        msg_name: std::ptr::from_ref(&destination)
+            .cast::<libc::c_void>()
+            .cast_mut(),
+        msg_namelen: socklen::<libc::sockaddr_in>(),
+        msg_iov: std::ptr::from_mut(&mut iov),
+        msg_iovlen: 1,
+        msg_control: std::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let send_entry = opcode::SendMsg::new(Fd(sender), std::ptr::from_ref(&msghdr))
+        .build()
+        .user_data(USER_DATA_TX_BASE);
+    // SAFETY: the entry borrows `msghdr`/`iov`/`destination`, which are
+    // locals that stay alive until the completion is reaped below.
+    unsafe {
+        ring.submission()
+            .push(&send_entry)
+            .map_err(|error| Error::net(format!("submission queue full: {error}")))?;
+    }
+
+    let mut bytes_received = 0;
+    let mut bytes_sent = 0;
+    while bytes_received == 0 || bytes_sent == 0 {
+        ring.submit_and_wait(1)
+            .map_err(|error| Error::net(format!("submit_and_wait failed: {error}")))?;
+        let mut completion = ring.completion();
+        completion.sync();
+        for cqe in &mut completion {
+            let user_data = cqe.user_data();
+            let result = cqe.result();
+            if result < 0 {
+                return Err(Error::net(format!(
+                    "io_uring smoke operation failed: {}",
+                    io::Error::from_raw_os_error(-result)
+                )));
+            }
+            if user_data == USER_DATA_RECV {
+                bytes_received = usize::try_from(result)
+                    .map_err(|_| Error::net("kernel reported an impossible receive length"))?;
+                if bytes_received != payload.len() {
                     return Err(Error::net(format!(
-                        "io_uring smoke operation failed: {}",
-                        io::Error::from_raw_os_error(-result)
+                        "io_uring receive returned {bytes_received} bytes, expected {}",
+                        payload.len()
                     )));
                 }
-                if user_data == USER_DATA_RECV {
-                    received = result as usize;
-                    if received != payload.len() {
-                        return Err(Error::net(format!(
-                            "io_uring receive returned {received} bytes, expected {}",
-                            payload.len()
-                        )));
-                    }
-                    if &rx.data[..received] != payload {
-                        return Err(Error::net("io_uring loopback payload mismatch".to_string()));
-                    }
-                    let mut ifindex = 0u32;
-                    let mut found = false;
-                    unsafe {
-                        let mut cmsg = libc::CMSG_FIRSTHDR(&*rx.msghdr);
-                        while !cmsg.is_null() {
-                            if (*cmsg).cmsg_level == libc::IPPROTO_IP
-                                && (*cmsg).cmsg_type == libc::IP_PKTINFO
-                            {
-                                let info = std::ptr::read_unaligned(
-                                    libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo
-                                );
-                                ifindex = info.ipi_ifindex as u32;
-                                found = true;
-                            }
-                            cmsg = libc::CMSG_NXTHDR(&*rx.msghdr, cmsg);
-                        }
-                    }
-                    if !found || ifindex == 0 {
-                        return Err(Error::net(
-                            "io_uring RECVMSG did not deliver IP_PKTINFO metadata".to_string(),
-                        ));
-                    }
-                } else if user_data == USER_DATA_TX_BASE {
-                    sent = result as usize;
-                    if sent != payload.len() {
-                        return Err(Error::net(format!(
-                            "io_uring send returned {sent} bytes, expected {}",
-                            payload.len()
-                        )));
-                    }
+                if &rx.data[..bytes_received] != payload {
+                    return Err(Error::net("io_uring loopback payload mismatch".to_string()));
+                }
+                verify_pktinfo(&rx)?;
+            } else if user_data == USER_DATA_TX_BASE {
+                bytes_sent = usize::try_from(result)
+                    .map_err(|_| Error::net("kernel reported an impossible send length"))?;
+                if bytes_sent != payload.len() {
+                    return Err(Error::net(format!(
+                        "io_uring send returned {bytes_sent} bytes, expected {}",
+                        payload.len()
+                    )));
                 }
             }
         }
-        Ok(())
-    })();
-
-    unsafe {
-        libc::close(receiver);
-        libc::close(sender);
     }
-    result
+    Ok(())
+}
+
+/// Verify the `IP_PKTINFO` ancillary data of the completed RECVMSG.
+///
+/// # Errors
+///
+/// Returns an error when the control message list carries no usable
+/// `IP_PKTINFO` entry.
+fn verify_pktinfo(rx: &ReceiveBuffers) -> Result<u32> {
+    let mut ifindex = 0u32;
+    let mut found = false;
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "walking the ancillary-data list is one logical parsing unit"
+    )]
+    // SAFETY: the loop only reads within the control buffer of `rx.msghdr`;
+    // every cmsg pointer comes from CMSG_FIRSTHDR/CMSG_NXTHDR for that buffer.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(std::ptr::from_ref(&*rx.msghdr));
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
+                let info = std::ptr::read_unaligned(
+                    libc::CMSG_DATA(cmsg)
+                        .cast::<libc::in_pktinfo>()
+                        .cast_const(),
+                );
+                ifindex = u32::try_from(info.ipi_ifindex).unwrap_or(0);
+                found = true;
+            }
+            cmsg = libc::CMSG_NXTHDR(std::ptr::from_ref(&*rx.msghdr), cmsg);
+        }
+    }
+    if !found || ifindex == 0 {
+        return Err(Error::net(
+            "io_uring RECVMSG did not deliver IP_PKTINFO metadata".to_string(),
+        ));
+    }
+    Ok(ifindex)
 }
 
 #[cfg(test)]
@@ -816,14 +1023,24 @@ mod tests {
         };
         let op = SendOp::new(&outbound);
         assert_eq!(op.len(), 4);
-        assert!(op.msghdr.msg_controllen as usize <= op.control.len() * size_of::<usize>());
+        assert!(op.msghdr.msg_controllen <= op.control.len() * size_of::<usize>());
         assert!(op.msghdr.msg_controllen > 0);
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "verifying the one control message is a single logical unit"
+        )]
+        // SAFETY: the reads stay inside the control buffer allocated by
+        // SendOp::new; cmsg comes from CMSG_FIRSTHDR for that buffer.
         unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&*op.msghdr);
-            assert!(!cmsg.is_null());
-            assert_eq!((*cmsg).cmsg_level, libc::IPPROTO_IP);
-            assert_eq!((*cmsg).cmsg_type, libc::IP_PKTINFO);
-            let info = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo);
+            let cmsg = libc::CMSG_FIRSTHDR(std::ptr::from_ref(&*op.msghdr));
+            assert!(!cmsg.is_null(), "expected a control message");
+            assert_eq!((*cmsg).cmsg_level, libc::IPPROTO_IP, "cmsg level");
+            assert_eq!((*cmsg).cmsg_type, libc::IP_PKTINFO, "cmsg type");
+            let info = std::ptr::read_unaligned(
+                libc::CMSG_DATA(cmsg)
+                    .cast::<libc::in_pktinfo>()
+                    .cast_const(),
+            );
             assert_eq!(info.ipi_ifindex, 7);
             assert_eq!(
                 Ipv4Addr::from(u32::from_be(info.ipi_spec_dst.s_addr)),
@@ -840,7 +1057,8 @@ mod tests {
         };
         let op = SendOp::new(&outbound);
         assert_eq!(op.msghdr.msg_controllen, 0);
-        let addr = unsafe { &*(op.msghdr.msg_name as *const libc::sockaddr_in) };
+        // SAFETY: SendOp::new always stores a sockaddr_in in msg_name.
+        let addr = unsafe { &*op.msghdr.msg_name.cast::<libc::sockaddr_in>().cast_const() };
         assert_eq!(u16::from_be(addr.sin_port), DHCP_SERVER_PORT);
     }
 
@@ -854,9 +1072,8 @@ mod tests {
     fn second_listener_cannot_bind_the_same_port() {
         let first = UdpDhcpSocket::bind(0).expect("io_uring socket bind");
         let port = first.local_port().unwrap();
-        let error = match UdpDhcpSocket::bind(port) {
-            Ok(_) => panic!("second listener bound the same port"),
-            Err(error) => error,
+        let Err(error) = UdpDhcpSocket::bind(port) else {
+            panic!("second listener bound the same port")
         };
         assert!(matches!(error, Error::Net(_)), "{error}");
     }

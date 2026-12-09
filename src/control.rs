@@ -1,6 +1,6 @@
 //! Local control RPC between the `dhxpro` service and `dhxtool`.
 //!
-//! `dhxpro` is the single writer for the FeOxDB store. Reservation management
+//! `dhxpro` is the single writer for the `FeOxDB` store. Reservation management
 //! therefore goes through the running service instead of opening the store
 //! from a second process. The transport is a Unix domain socket owned by the
 //! daemon; the wire format is a 4-byte big-endian payload length followed by a
@@ -12,9 +12,9 @@
 //! administer the server.
 //!
 //! Requests are handled by a dedicated thread that locks the same
-//! [`DhcpServer`] the io_uring loop uses. Reservation and lease listing send
-//! their data frames with io_uring, while the client receives and decodes them
-//! through its own ring. A reservation mutation and a DHCP packet therefore
+//! [`DhcpServer`] the `io_uring` loop uses. Reservation and lease listing send
+//! their data frames with `io_uring`, while the client receives and decodes
+//! them through its own ring. A reservation mutation and a DHCP packet therefore
 //! never observe partially applied state; the service's durable redo journal
 //! still provides crash recovery.
 
@@ -72,39 +72,59 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// One management operation. Payload values are already validated by
 /// `dhxtool` where possible and revalidated by the daemon's domain layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Request {
     /// Protocol handshake, always the first frame on a connection.
     Hello {
+        /// Protocol version the client speaks.
         protocol: u16,
     },
     /// Runtime health and state summary.
     Status,
     /// Stream all stored reservation records, sorted by MAC.
     ListReservations,
+    /// Create or replace a fixed reservation.
     AddReservation {
+        /// Client hardware address.
         mac: MacAddr,
+        /// Subnet scope.
         subnet: String,
+        /// Reserved address.
         ip: Ipv4Addr,
+        /// Optional hostname.
         hostname: Option<String>,
     },
     /// `hostname` is `None` to keep the current value, `Some(None)` to clear
     /// it and `Some(Some(value))` to replace it.
     UpdateReservation {
+        /// Client hardware address.
         mac: MacAddr,
+        /// Subnet scope.
         subnet: String,
+        /// Reserved address.
         ip: Ipv4Addr,
+        /// Optional hostname.
         hostname: Option<Option<String>>,
     },
+    /// Re-enable a disabled reservation.
     EnableReservation {
+        /// Client hardware address.
         mac: MacAddr,
+        /// Subnet scope.
         subnet: String,
     },
+    /// Disable a reservation without deleting it.
     DisableReservation {
+        /// Client hardware address.
         mac: MacAddr,
+        /// Subnet scope.
         subnet: String,
     },
+    /// Delete a reservation.
     RemoveReservation {
+        /// Client hardware address.
         mac: MacAddr,
+        /// Subnet scope.
         subnet: String,
     },
     /// Stream all stored lease records in store key order.
@@ -114,46 +134,71 @@ pub enum Request {
 /// Runtime summary returned by [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReport {
+    /// Daemon process id.
     pub pid: u32,
+    /// Daemon version string.
     pub version: String,
+    /// Control protocol version.
     pub protocol: u16,
+    /// Absolute store path.
     pub store_path: String,
+    /// True when the store accepts mutations.
     pub store_healthy: bool,
+    /// Failure message when unhealthy.
     pub store_health: Option<String>,
+    /// Number of stored reservations.
     pub reservations: u64,
+    /// Number of stored leases.
     pub leases: u64,
+    /// Number of IP-owner entries.
     pub ip_owners: u64,
+    /// Number of configured subnets.
     pub subnets: u64,
 }
 
 /// One reply. [`Response::Error`] carries an operator-facing message from the
 /// daemon; the client turns it into [`Error::Remote`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Response {
+    /// Handshake reply.
     Hello {
+        /// Protocol version the daemon speaks.
         protocol: u16,
+        /// Daemon version string.
         version: String,
+        /// Daemon process id.
         pid: u32,
     },
+    /// Runtime summary.
     Status(StatusReport),
     /// A fragment of one postcard-encoded reservation record.
     ReservationChunk {
+        /// True when this fragment completes the record.
         end_of_record: bool,
+        /// Encoded record fragment.
         bytes: Vec<u8>,
     },
+    /// Plain acknowledgement.
     Ok,
+    /// Operator-facing failure message.
     Error {
+        /// The message.
         message: String,
     },
+    /// Terminal marker of a reservation listing.
     ReservationsEnd,
     /// A fragment of one postcard-encoded lease record.
     ///
     /// New response variants are appended so the postcard discriminants of
     /// existing responses stay stable.
     LeaseChunk {
+        /// True when this fragment completes the record.
         end_of_record: bool,
+        /// Encoded record fragment.
         bytes: Vec<u8>,
     },
+    /// Terminal marker of a lease listing.
     LeasesEnd,
 }
 
@@ -179,6 +224,10 @@ impl ListingKind {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the wire flag is genuinely binary; an enum would add a third name for the same bit"
+    )]
     fn chunk(self, end_of_record: bool, bytes: Vec<u8>) -> Response {
         match self {
             ListingKind::Reservations => Response::ReservationChunk {
@@ -209,6 +258,7 @@ const _: () = {
 /// The daemon-side control listener.
 ///
 /// Dropping it signals the background thread and removes the socket file.
+#[derive(Debug)]
 pub struct ControlServer {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
@@ -221,6 +271,11 @@ impl ControlServer {
     /// Any existing socket is probed first: a live listener is an error, while
     /// a stale socket left by a crashed process is replaced. Paths that are
     /// not Unix sockets are never removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket cannot be prepared, bound or
+    /// configured, or the serving thread cannot start.
     pub fn start(server: Arc<Mutex<DhcpServer>>) -> Result<Self> {
         let socket_path = {
             let guard = server
@@ -265,12 +320,17 @@ impl ControlServer {
         })
     }
 
+    /// Path of the control socket.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 }
 
 impl Drop for ControlServer {
+    #[expect(
+        clippy::print_stderr,
+        reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
+    )]
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -346,6 +406,10 @@ fn prepare_socket_path(path: &Path) -> Result<()> {
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
+)]
 fn serve(listener: &UnixListener, server: &Mutex<DhcpServer>, shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -372,6 +436,7 @@ fn serve_connection(
     server: &Mutex<DhcpServer>,
     shutdown: &AtomicBool,
 ) -> Result<()> {
+    // SAFETY: `geteuid` has no preconditions and reads no process memory.
     authenticate_peer(&stream, unsafe { libc::geteuid() })?;
     stream
         .set_read_timeout(Some(CONNECTION_READ_TIMEOUT))
@@ -437,15 +502,18 @@ fn serve_connection(
 
 fn authenticate_peer(stream: &UnixStream, service_uid: libc::uid_t) -> Result<()> {
     let mut credentials = MaybeUninit::<libc::ucred>::uninit();
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // Linux supplies the credentials captured when the peer connected.
+    let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>())
+        .expect("`libc::ucred` always fits in a `socklen_t`");
+    // SAFETY: Linux supplies the credentials captured when the peer
+    // connected. `credentials` is uninitialized; getsockopt fully initializes
+    // it before the `assume_init` below, and writes only within `len`.
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
             credentials.as_mut_ptr().cast(),
-            &mut len,
+            std::ptr::from_mut(&mut len),
         )
     };
     if rc != 0 {
@@ -454,9 +522,10 @@ fn authenticate_peer(stream: &UnixStream, service_uid: libc::uid_t) -> Result<()
             io::Error::last_os_error()
         )));
     }
-    if len as usize != size_of::<libc::ucred>() {
+    if len != libc::socklen_t::try_from(size_of::<libc::ucred>()).unwrap_or(0) {
         return Err(Error::control("invalid control peer credentials"));
     }
+    // SAFETY: the getsockopt above returned success and wrote a full ucred.
     if unsafe { credentials.assume_init() }.uid != service_uid {
         return Err(Error::control(
             "control peer UID does not match the service UID",
@@ -599,13 +668,10 @@ fn handle_request(server: &Mutex<DhcpServer>, request: Request) -> Response {
         };
     }
 
-    let mut guard = match server.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return Response::Error {
-                message: "server state lock is poisoned".to_string(),
-            }
-        }
+    let Ok(mut guard) = server.lock() else {
+        return Response::Error {
+            message: "server state lock is poisoned".to_string(),
+        };
     };
     let server = &mut *guard;
     match request {
@@ -694,6 +760,7 @@ fn admin_response(server: &mut DhcpServer, request: Request) -> Response {
 }
 
 /// `dhxtool`-side connection to the daemon.
+#[derive(Debug)]
 pub struct ControlClient {
     stream: UnixStream,
     server_version: String,
@@ -716,6 +783,11 @@ impl Drop for StreamSession<'_> {
 
 impl ControlClient {
     /// Connect and perform the protocol handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket cannot be connected to or the
+    /// handshake fails.
     pub fn connect(socket_path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket_path).map_err(|error| {
             Error::control(format!(
@@ -729,6 +801,11 @@ impl ControlClient {
     /// Connect only if a daemon is listening. A missing or stale socket is
     /// reported as `None`; any other failure is an error so `dhxtool` never
     /// silently falls back to opening a store that a live daemon owns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the path exists but is not a Unix socket, or the
+    /// handshake fails.
     pub fn connect_if_running(socket_path: &Path) -> Result<Option<Self>> {
         match fs::symlink_metadata(socket_path) {
             Ok(metadata) if !metadata.file_type().is_socket() => {
@@ -810,6 +887,10 @@ impl ControlClient {
     /// Exchange one frame without interpreting a [`Response::Error`].
     /// Use [`Self::list_reservations`] or [`Self::list_leases`] for streamed
     /// listings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exchange fails.
     pub fn call(&mut self, request: &Request) -> Result<Response> {
         if matches!(request, Request::ListReservations | Request::ListLeases) {
             return Err(Error::control_protocol(
@@ -827,6 +908,10 @@ impl ControlClient {
     }
 
     /// Send one request and turn a remote error into [`Error::Remote`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exchange fails or the daemon reports one.
     pub fn request(&mut self, request: &Request) -> Result<Response> {
         match self.call(request)? {
             Response::Error { message } => Err(Error::Remote(message)),
@@ -835,6 +920,10 @@ impl ControlClient {
     }
 
     /// Read the complete, sorted reservation snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn list_reservations(&mut self) -> Result<Vec<ReservationRecord>> {
         let mut records = Vec::new();
         self.stream_reservations(|record| {
@@ -847,6 +936,10 @@ impl ControlClient {
     /// Receive reservation records incrementally. The callback runs once per
     /// complete record, so callers do not need to buffer the complete listing.
     /// Returning an error closes the socket, which tells dhxpro to stop sending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn stream_reservations(
         &mut self,
         on_record: impl FnMut(ReservationRecord) -> Result<()>,
@@ -854,9 +947,13 @@ impl ControlClient {
         self.stream_reservations_cancellable(&AtomicBool::new(false), on_record)
     }
 
-    /// Like [Self::stream_reservations], with a flag the caller can set to
+    /// Like [`Self::stream_reservations`], with a flag the caller can set to
     /// interrupt socket I/O. The callback can also check the flag if it blocks.
     /// This method does not install process signal handlers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn stream_reservations_cancellable(
         &mut self,
         cancelled: &AtomicBool,
@@ -869,6 +966,10 @@ impl ControlClient {
     ///
     /// This convenience buffers every record. Use [`Self::stream_leases`] to
     /// render incrementally without collecting the listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn list_leases(&mut self) -> Result<Vec<LeaseRecord>> {
         let mut records = Vec::new();
         self.stream_leases(|record| {
@@ -882,6 +983,10 @@ impl ControlClient {
     /// runs once per complete record, so callers do not need to buffer the
     /// complete listing. Returning an error closes the socket, which tells
     /// dhxpro to stop sending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn stream_leases(
         &mut self,
         on_record: impl FnMut(LeaseRecord) -> Result<()>,
@@ -889,9 +994,13 @@ impl ControlClient {
         self.stream_leases_cancellable(&AtomicBool::new(false), on_record)
     }
 
-    /// Like [Self::stream_leases], with a flag the caller can set to interrupt
+    /// Like [`Self::stream_leases`], with a flag the caller can set to interrupt
     /// socket I/O. The callback can also check the flag if it blocks. This
     /// method does not install process signal handlers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream fails.
     pub fn stream_leases_cancellable(
         &mut self,
         cancelled: &AtomicBool,
@@ -1021,7 +1130,10 @@ fn read_frame_uring<T: DeserializeOwned>(
     let Some(length_bytes) = reader.recv_exact(4, cancelled, &mut inactivity)? else {
         return Ok(None);
     };
-    let length = u32::from_be_bytes(length_bytes.try_into().unwrap()) as usize;
+    let length_prefix: [u8; 4] = length_bytes.try_into().map_err(|_| {
+        Error::control_protocol("control frame length prefix must be four bytes".to_string())
+    })?;
+    let length = usize::try_from(u32::from_be_bytes(length_prefix)).unwrap_or(usize::MAX);
     if length == 0 || length > MAX_FRAME_LEN {
         return Err(Error::control_protocol(format!(
             "control frame length {length} is outside 1..={MAX_FRAME_LEN}"
@@ -1040,7 +1152,7 @@ fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>>
     if !read_exact_or_eof(reader, &mut length_bytes)? {
         return Ok(None);
     }
-    let length = u32::from_be_bytes(length_bytes) as usize;
+    let length = usize::try_from(u32::from_be_bytes(length_bytes)).unwrap_or(usize::MAX);
     if length == 0 || length > MAX_FRAME_LEN {
         return Err(Error::control_protocol(format!(
             "control frame length {length} is outside 1..={MAX_FRAME_LEN}"
@@ -1113,7 +1225,8 @@ impl FrameReader {
                     self.buffer[1],
                     self.buffer[2],
                     self.buffer[3],
-                ]) as usize;
+                ]);
+                let length = usize::try_from(length).unwrap_or(usize::MAX);
                 if length == 0 || length > MAX_FRAME_LEN {
                     return Err(Error::control_protocol(format!(
                         "control frame length {length} is outside 1..={MAX_FRAME_LEN}"
@@ -1163,7 +1276,7 @@ mod tests {
         let yaml = crate::config::example_config()
             .replacen(
                 "storage:\n",
-                &format!("control_socket: {:?}\nstorage:\n", socket),
+                &format!("control_socket: {socket:?}\nstorage:\n"),
                 1,
             )
             .replacen("/var/lib/dhxpro/state.feox", store.to_str().unwrap(), 1);
@@ -1174,8 +1287,8 @@ mod tests {
         (dir, socket, Arc::new(Mutex::new(server)))
     }
 
-    fn call(client: &mut ControlClient, request: Request) -> Response {
-        client.call(&request).unwrap()
+    fn call(client: &mut ControlClient, request: &Request) -> Response {
+        client.call(request).unwrap()
     }
 
     fn reservations(client: &mut ControlClient) -> Vec<ReservationRecord> {
@@ -1218,7 +1331,7 @@ mod tests {
 
     #[test]
     fn oversized_and_zero_length_frames_are_rejected() {
-        for length in [0u32, (MAX_FRAME_LEN as u32) + 1] {
+        for length in [0u32, u32::try_from(MAX_FRAME_LEN).unwrap_or(u32::MAX) + 1] {
             let (mut writer, mut reader) = UnixStream::pair().unwrap();
             writer.write_all(&length.to_be_bytes()).unwrap();
             let error = read_frame::<_, Request>(&mut reader).unwrap_err();
@@ -1237,6 +1350,7 @@ mod tests {
     #[test]
     fn peer_credentials_require_the_service_uid() {
         let (stream, _peer) = UnixStream::pair().unwrap();
+        // SAFETY: `geteuid` has no preconditions and reads no process memory.
         let uid = unsafe { libc::geteuid() };
         authenticate_peer(&stream, uid).unwrap();
         assert!(authenticate_peer(&stream, uid ^ 1).is_err());
@@ -1283,7 +1397,7 @@ mod tests {
             assert_eq!(
                 call(
                     &mut client,
-                    Request::AddReservation {
+                    &Request::AddReservation {
                         mac,
                         subnet: subnet.to_string(),
                         ip,
@@ -1309,7 +1423,7 @@ mod tests {
             assert_eq!(entry.hostname.as_deref(), Some(hostname.as_str()));
         }
         assert!(matches!(
-            call(&mut client, Request::Status),
+            call(&mut client, &Request::Status),
             Response::Status(_)
         ));
     }
@@ -1374,7 +1488,7 @@ mod tests {
             assert_eq!(entry.hostname.as_deref(), Some(hostname.as_str()));
         }
         assert!(matches!(
-            call(&mut client, Request::Status),
+            call(&mut client, &Request::Status),
             Response::Status(_)
         ));
     }
@@ -1389,8 +1503,9 @@ mod tests {
             let mut guard = server.lock().unwrap();
             let (coordinator, _, now) = guard.admin_parts();
             for index in 0..total {
-                let mac = MacAddr::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, index as u8]);
-                let ip = Ipv4Addr::new(192, 168, 1, 100 + index as u8);
+                let index = u8::try_from(index).unwrap();
+                let mac = MacAddr::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, index]);
+                let ip = Ipv4Addr::new(192, 168, 1, 100 + index);
                 let mut record = LeaseRecord {
                     mac,
                     ..Default::default()
@@ -1422,7 +1537,7 @@ mod tests {
         assert_eq!(streamed, expected);
         assert!(streamed.len() > LEASE_SCAN_PAGE);
         assert!(matches!(
-            call(&mut client, Request::Status),
+            call(&mut client, &Request::Status),
             Response::Status(_)
         ));
     }
@@ -1442,6 +1557,10 @@ mod tests {
         assert_abandoned_listing_closes_socket(ListingKind::Leases, false);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test helper switch; two wrappers would hide that only one flag varies"
+    )]
     fn assert_abandoned_listing_closes_socket(kind: ListingKind, panic_in_visitor: bool) {
         let (_dir, socket, server) = test_server();
         let listener = UnixListener::bind(&socket).unwrap();
@@ -1477,11 +1596,13 @@ mod tests {
             if panic_in_visitor {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
-                        ListingKind::Reservations => client
-                            .stream_reservations(|_| panic!("visitor unwound"))
-                            .unwrap(),
+                        ListingKind::Reservations => {
+                            client
+                                .stream_reservations(|_| panic!("visitor unwound"))
+                                .unwrap();
+                        }
                         ListingKind::Leases => {
-                            client.stream_leases(|_| panic!("visitor unwound")).unwrap()
+                            client.stream_leases(|_| panic!("visitor unwound")).unwrap();
                         }
                     }));
                 assert!(result.is_err());
@@ -1513,14 +1634,14 @@ mod tests {
         let _control = ControlServer::start(Arc::clone(&server)).unwrap();
         let mut client = ControlClient::connect(&socket).unwrap();
         assert_eq!(client.server_version(), env!("CARGO_PKG_VERSION"));
-        assert!(reservations(&mut client).is_empty());
-        assert!(leases(&mut client).is_empty());
+        assert_eq!(reservations(&mut client), []);
+        assert_eq!(leases(&mut client), []);
 
         let mac = MacAddr::parse("aabbccddee01").unwrap();
         assert_eq!(
             call(
                 &mut client,
-                Request::AddReservation {
+                &Request::AddReservation {
                     mac,
                     subnet: "lan".to_string(),
                     ip: Ipv4Addr::new(192, 168, 1, 111),
@@ -1546,7 +1667,7 @@ mod tests {
         assert_eq!(
             call(
                 &mut client,
-                Request::DisableReservation {
+                &Request::DisableReservation {
                     mac,
                     subnet: "lan".to_string(),
                 }
@@ -1557,14 +1678,14 @@ mod tests {
         assert_eq!(
             call(
                 &mut client,
-                Request::RemoveReservation {
+                &Request::RemoveReservation {
                     mac,
                     subnet: "lan".to_string(),
                 }
             ),
             Response::Ok
         );
-        assert!(reservations(&mut client).is_empty());
+        assert_eq!(reservations(&mut client), []);
     }
 
     #[test]
@@ -1591,7 +1712,7 @@ mod tests {
         let (_dir, socket, server) = test_server();
         let _control = ControlServer::start(server).unwrap();
         let mut client = ControlClient::connect(&socket).unwrap();
-        match call(&mut client, Request::Status) {
+        match call(&mut client, &Request::Status) {
             Response::Status(status) => {
                 assert_eq!(status.pid, std::process::id());
                 assert_eq!(status.protocol, PROTOCOL_VERSION);
@@ -1663,9 +1784,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.sock");
         fs::write(&path, b"not a socket").unwrap();
-        let error = match ControlClient::connect_if_running(&path) {
-            Ok(_) => panic!("a regular file was treated as a running service"),
-            Err(error) => error,
+        let Err(error) = ControlClient::connect_if_running(&path) else {
+            panic!("a regular file was treated as a running service")
         };
         assert!(matches!(error, Error::Control(_)), "{error}");
     }
@@ -1674,9 +1794,8 @@ mod tests {
     fn a_regular_file_is_never_removed() {
         let (_dir, socket, server) = test_server();
         fs::write(&socket, b"do not delete me").unwrap();
-        let error = match ControlServer::start(server) {
-            Ok(_) => panic!("control server replaced a regular file"),
-            Err(error) => error,
+        let Err(error) = ControlServer::start(server) else {
+            panic!("control server replaced a regular file")
         };
         assert!(error.to_string().contains("not a Unix socket"), "{error}");
         assert_eq!(fs::read(&socket).unwrap(), b"do not delete me");

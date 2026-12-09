@@ -1,4 +1,4 @@
-//! dhxpro DHCPv4 service.
+//! `dhxpro` `DHCPv4` service.
 //!
 //! This binary only runs the server. Reservation management, diagnostics and
 //! other utilities live in the separate `dhxtool` binary. While the service is
@@ -38,6 +38,10 @@ struct Cli {
     unexpected: Vec<String>,
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
+)]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
@@ -61,6 +65,11 @@ fn run(cli: &Cli) -> Result<()> {
     serve(&cli.config)
 }
 
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "stdout/stderr are the intended operator-facing channels; this static musl build has no logging framework"
+)]
 fn serve(config_path: &Path) -> Result<()> {
     let config = Config::load(config_path)?;
     println!("{}", config.details());
@@ -85,7 +94,7 @@ fn serve(config_path: &Path) -> Result<()> {
         "dhxpro: opening persistent store {}",
         config.storage.path.display()
     );
-    let server = DhcpServer::new(config, store)?;
+    let server = DhcpServer::new(config, &store)?;
     eprintln!("dhxpro: storage health: {:?}", server.health());
     let server = Arc::new(Mutex::new(server));
 
@@ -113,7 +122,7 @@ mod tests {
     fn config_defaults_to_etc_and_takes_no_command() {
         let cli = Cli::try_parse_from(["dhxpro"]).unwrap();
         assert_eq!(cli.config, PathBuf::from("/etc/dhxpro.yaml"));
-        assert!(cli.unexpected.is_empty());
+        assert_eq!(cli.unexpected, Vec::<String>::new());
     }
 
     #[test]
