@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Added `src/api/`, an HTTP/1.1 REST adapter for runtime status, reservations and leases. It delegates all operations to the existing Unix control socket; streamed record reads retain the cancellable `io_uring` client path.
+- Added `src/api/`, an HTTP/1.1 REST adapter for runtime status, reservations and leases. It delegates all operations to the existing Unix control socket; reservation and lease listings stream JSON arrays and cancel active control streams on API shutdown.
 - Added an opt-in HTTP listener on `127.0.0.1:8080`, enabled only with a 32-byte-minimum `DHXPRO_API_TOKEN`; requests use bearer authentication and `DHXPRO_API_BIND` can override the bind address.
 - Added the mandatory BeautifulRust `rust-best-practices` agent skill under `.agents/skills/` and made it a repository-wide Rust change requirement.
 

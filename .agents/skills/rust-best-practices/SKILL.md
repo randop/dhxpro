@@ -12,7 +12,7 @@ description: >-
 
 # Rust best practices
 
-Distilled from five Rust style and design guides, with a digest of each in `references/`.
+Distilled from five Rust style and design guides, with local digests in `references/` where available.
 Where they disagree, this file says which to follow and why.
 
 ## 1. Mindset
@@ -495,7 +495,7 @@ Before returning Rust code, confirm:
 ## References
 
 Read these when you need the reasoning behind a rule or a complete checklist for a task.
-Each is a condensed digest of one source.
+Local reference files are condensed digests.
 
 - `references/rust-api-guidelines.md` (https://rust-lang.github.io/api-guidelines/):
   designing a public API or crate; all 54 checklist items with conventions.
@@ -504,7 +504,7 @@ Each is a condensed digest of one source.
   borrow-checker tactics, dependencies, CI.
 - `references/rust-design-patterns.md` (https://rust-unofficial.github.io/patterns/):
   idioms, patterns, and anti-patterns with code.
-- `references/microsoft-rust-guidelines.md` (https://microsoft.github.io/rust-guidelines/):
+- [Microsoft Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/) (upstream):
   error struct design, panic policy, unsafe policy, async, workspace layout, performance.
 - `references/google-rust-style-guide.md` (https://google.github.io/styleguide/rustguide.html):
   formatting, imports, module layout, accessor naming, application vs library.

@@ -71,11 +71,16 @@ directly. Reservation and lease listing are received through
 which use the existing cancellable `io_uring` receive path. The API is disabled unless `DHXPRO_API_TOKEN` is set to a secret of at least
 32 bytes. Requests require `Authorization: Bearer <token>`. The default bind
 is `127.0.0.1:8080`; `DHXPRO_API_BIND` can override it, but non-loopback
-binds should be placed behind TLS and an authenticated reverse proxy.
+binds require a TLS reverse proxy and restricted listener access as described
+in the [deployment guidance](README.md#http-management-api).
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6757539d8b1a3249e844bd5c7635e224ca767e80d4d1399bc92420fb4b1d4beb -->
 
 ### **HTTP REST API**
 
-```
+```mermaid
 flowchart TD
     A["dhxpro daemon startup"] --> B["Load configuration and run preflight"]
     B --> C["Initialize DHCP server and storage"]
@@ -89,11 +94,11 @@ flowchart TD
 
     I --> J["Bind HTTP listener<br/>Default: 127.0.0.1:8080"]
     J --> K["Non-blocking TCP accept loop"]
-    K --> L["Spawn HTTP request worker"]
+    K --> L["Spawn worker when a slot is available"]
 
-    L --> M["Parse HTTP/1.1 request<br/>JSON / 64 KiB maximum"]
+    L --> M["Read HTTP/1.1 request<br/>64 KiB and 5-second limits"]
     M --> N{"Valid HTTP request?"}
-    N -->|No| O["400 Bad Request"]
+    N -->|No| O["400 Bad Request or 408 Request Timeout"]
     N -->|Yes| P{"Valid Bearer token?"}
 
     P -->|No| Q["401 Unauthorized"]
@@ -112,14 +117,14 @@ flowchart TD
     W -->|GET /v1/leases| H4["List leases"]
 
     W -->|POST /v1/reservations| H5["Add reservation"]
-    W -->|PUT /v1/reservations/{mac}| H6["Update reservation"]
-    W -->|POST .../{mac}/enable| H7["Enable reservation"]
-    W -->|POST .../{mac}/disable| H8["Disable reservation"]
-    W -->|DELETE .../{mac}/{subnet}| H9["Remove reservation"]
+    W -->|"PUT /v1/reservations/{mac}"| H6["Update reservation"]
+    W -->|"POST .../{mac}/enable"| H7["Enable reservation"]
+    W -->|"POST .../{mac}/disable"| H8["Disable reservation"]
+    W -->|"DELETE .../{mac}/{subnet}"| H9["Remove reservation"]
 
     W -->|Unknown route| NF["404 Not Found"]
 
-    H1 --> RESP["Serialize JSON HTTP response"]
+    H1 --> RESP["Write JSON HTTP response"]
     H2 --> CS["ControlServer"]
     H3 --> UR["io_uring streaming"]
     H4 --> UR
@@ -148,11 +153,52 @@ flowchart TD
 
 ### **Control socket and io_uring request sequence**
 
-FeOxDBio_uringDhcpServerControlServerUnix Domain SocketControlClientHTTP API WorkerHTTP ClientFeOxDBio_uringDhcpServerControlServerUnix Domain SocketControlClientHTTP API WorkerHTTP Client#chatgpt-mermaid-\_r_p5\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_p5\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_p5\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_p5\_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_p5\_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_p5\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_p5\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_p5\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_p5\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_p5\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_p5\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_p5\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_p5\_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_p5\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_p5\_ p{margin:0;}#chatgpt-mermaid-\_r_p5\_ .actor{stroke:rgb(31, 78, 148);fill:rgb(9, 23, 44);stroke-width:1;}#chatgpt-mermaid-\_r_p5\_ rect.actor.outer-path[data-look="neo"]{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ rect.note[data-look="neo"]{stroke:rgb(58, 132, 63);fill:rgb(48, 48, 48);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ text.actor>tspan{fill:rgb(237, 237, 237);stroke:none;}#chatgpt-mermaid-\_r_p5\_ .actor-line{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_p5\_ .innerArc{stroke-width:1.5;stroke-dasharray:none;}#chatgpt-mermaid-\_r_p5\_ .messageLine0{stroke-width:1.5;stroke-dasharray:none;stroke:rgb(154, 154, 154);}#chatgpt-mermaid-\_r_p5\_ .messageLine1{stroke-width:1.5;stroke-dasharray:2,2;stroke:rgb(154, 154, 154);}#chatgpt-mermaid-\_r_p5\_ [id$="-arrowhead"] path{fill:rgb(154, 154, 154);stroke:rgb(154, 154, 154);}#chatgpt-mermaid-\_r_p5\_ .sequenceNumber{fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_p5\_ [id$="-sequencenumber"]{fill:rgb(154, 154, 154);}#chatgpt-mermaid-\_r_p5\_ [id$="-crosshead"] path{fill:rgb(154, 154, 154);stroke:rgb(154, 154, 154);}#chatgpt-mermaid-\_r_p5\_ .messageText{fill:rgb(237, 237, 237);stroke:none;}#chatgpt-mermaid-\_r_p5\_ .labelBox{stroke:rgba(255, 255, 255, 0.15);fill:rgb(0, 0, 0);filter:none;}#chatgpt-mermaid-\_r_p5\_ .labelText,#chatgpt-mermaid-\_r_p5\_ .labelText>tspan{fill:rgb(237, 237, 237);stroke:none;}#chatgpt-mermaid-\_r_p5\_ .loopText,#chatgpt-mermaid-\_r_p5\_ .loopText>tspan{fill:rgb(237, 237, 237);stroke:none;}#chatgpt-mermaid-\_r_p5\_ .sectionTitle,#chatgpt-mermaid-\_r_p5\_ .sectionTitle>tspan{fill:rgb(237, 237, 237);stroke:none;}#chatgpt-mermaid-\_r_p5\_ .loopLine{stroke-width:2px;stroke-dasharray:2,2;stroke:rgba(255, 255, 255, 0.15);fill:rgba(255, 255, 255, 0.15);}#chatgpt-mermaid-\_r_p5\_ .note{stroke:rgb(58, 132, 63);fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_p5\_ .noteText,#chatgpt-mermaid-\_r_p5\_ .noteText>tspan{fill:rgb(237, 237, 237);stroke:none;font-weight:normal;}#chatgpt-mermaid-\_r_p5\_ .activation0{fill:rgb(48, 48, 48);stroke:hsl(0, 0%, 8.8235294118%);}#chatgpt-mermaid-\_r_p5\_ .activation1{fill:rgb(48, 48, 48);stroke:hsl(0, 0%, 8.8235294118%);}#chatgpt-mermaid-\_r_p5\_ .activation2{fill:rgb(48, 48, 48);stroke:hsl(0, 0%, 8.8235294118%);}#chatgpt-mermaid-\_r_p5\_ .actorPopupMenu{position:absolute;}#chatgpt-mermaid-\_r_p5\_ .actorPopupMenuPanel{position:absolute;fill:rgb(9, 23, 44);box-shadow:0px 8px 16px 0px rgba(0,0,0,0.2);filter:drop-shadow(3px 5px 2px rgb(0 0 0 / 0.4));}#chatgpt-mermaid-\_r_p5\_ .actor-man circle,#chatgpt-mermaid-\_r_p5\_ line{fill:rgb(9, 23, 44);stroke-width:2px;}#chatgpt-mermaid-\_r_p5\_ g rect.rect{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_p5\_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_p5\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_p5\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_p5\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_p5\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_p5\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_p5\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}Control protocol handshake completedalt[Status or reservation mutation][Reservation listing][Lease listing]HTTP/1.1 + JSON + Bearer Token1Parse request and validate token2Connect(control_socket)3Open UnixStream4Establish connection5Hello(protocol = 1)6Hello(protocol = 1, version, pid)7Send control Request8Postcard framed request9Forward request10Execute operation under shared mutex11Read or modify persistent state12Operation result13Result14Control Response15Decoded result16list_reservations()17Initialize ControlSocketUring18ListReservations request19Forward request20Read reservation records21Scan reservation records22Reservation records23Send reservation chunks24Receive io_uring frames25Decode complete records26Reservation collection27list_leases()28Initialize ControlSocketUring29ListLeases request30Forward request31Read lease records32Scan lease records33Lease records34Send lease chunks35Receive io_uring frames36Decode complete records37Lease collection38Serialize JSON response39HTTP status + JSON body40Close connection41
+```mermaid
+sequenceDiagram
+    participant Client as HTTP client
+    participant API as HTTP API worker
+    participant Control as Unix control server
+    participant State as DHCP server and FeOxDB
+    Client->>API: HTTP/1.1 request with bearer token
+    API->>API: Parse request and verify token
+    API->>Control: Connect and send Hello (protocol 1)
+    Control-->>API: Hello with version and PID
+    alt Status or reservation mutation
+        API->>Control: Send framed request
+        Control->>State: Read status or apply mutation
+        State-->>Control: Operation result
+        Control-->>API: Send framed response
+        API-->>Client: HTTP status and JSON response
+    else Reservation or lease listing
+        API->>Control: Send listing request
+        loop Each record
+            Control->>State: Read from reservation snapshot or lease page
+            Control-->>API: Send record frames via io_uring
+            API-->>Client: Write record to chunked JSON array
+        end
+        Control-->>API: Send stream end marker
+        API-->>Client: Finish JSON array and HTTP transfer
+    end
+```
 
 ### **Architectural boundaries**
 
-\#chatgpt-mermaid-\_r_pc\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_pc\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_pc\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_pc\_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_pc\_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_pc\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_pc\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_pc\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_pc\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_pc\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_pc\_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_pc\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_pc\_ p{margin:0;}#chatgpt-mermaid-\_r_pc\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .cluster-label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .cluster-label span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-\_r_pc\_ .label text,#chatgpt-mermaid-\_r_pc\_ span{fill:rgb(237, 237, 237);color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .node rect,#chatgpt-mermaid-\_r_pc\_ .node circle,#chatgpt-mermaid-\_r_pc\_ .node ellipse,#chatgpt-mermaid-\_r_pc\_ .node polygon,#chatgpt-mermaid-\_r_pc\_ .node path{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .rough-node .label text,#chatgpt-mermaid-\_r_pc\_ .node .label text,#chatgpt-mermaid-\_r_pc\_ .image-shape .label,#chatgpt-mermaid-\_r_pc\_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-\_r_pc\_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .rough-node .label,#chatgpt-mermaid-\_r_pc\_ .node .label,#chatgpt-mermaid-\_r_pc\_ .image-shape .label,#chatgpt-mermaid-\_r_pc\_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-\_r_pc\_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-\_r_pc\_ .root .anchor path{fill:rgb(175, 175, 175)!important;stroke-width:0;stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_pc\_ .arrowheadPath{fill:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_pc\_ .edgePath .path{stroke:rgb(175, 175, 175);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .flowchart-link{stroke:rgb(175, 175, 175);fill:none;}#chatgpt-mermaid-\_r_pc\_ .edgeLabel{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_pc\_ .edgeLabel p{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_pc\_ .edgeLabel rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_pc\_ .labelBkg{background-color:rgba(0, 0, 0, 0.5);}#chatgpt-mermaid-\_r_pc\_ .cluster rect{fill:rgb(48, 48, 48);stroke:rgba(255, 255, 255, 0.15);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .cluster text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ .cluster span{color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:12px;background:rgb(48, 48, 48);border:1px solid rgba(255, 255, 255, 0.15);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-\_r_pc\_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_pc\_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-\_r_pc\_ .icon-shape,#chatgpt-mermaid-\_r_pc\_ .image-shape{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-\_r_pc\_ .icon-shape p,#chatgpt-mermaid-\_r_pc\_ .image-shape p{background-color:rgb(0, 0, 0);padding:2px;}#chatgpt-mermaid-\_r_pc\_ .icon-shape .label rect,#chatgpt-mermaid-\_r_pc\_ .image-shape .label rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_pc\_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-\_r_pc\_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-\_r_pc\_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_pc\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_pc\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_pc\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_pc\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_pc\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_pc\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_pc\_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_pc\_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(153, 206, 255);}#chatgpt-mermaid-\_r_pc\_ .node tspan[font-weight="normal"],#chatgpt-mermaid-\_r_pc\_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-\_r_pc\_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .node rect,#chatgpt-mermaid-\_r_pc\_ .node circle,#chatgpt-mermaid-\_r_pc\_ .node ellipse,#chatgpt-mermaid-\_r_pc\_ .node polygon,#chatgpt-mermaid-\_r_pc\_ .node path{fill:rgb(0, 40, 77);stroke:rgba(255, 255, 255, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_pc\_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-\_r_pc\_ .mermaid-decision .label-container{fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-dasharray:2,2;}#chatgpt-mermaid-\_r_pc\_ .edgePaths .flowchart-link{stroke:rgb(175, 175, 175);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-\_r_pc\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_pc\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}Existing DHCP backendControl IPC layersrc/apiExternal interfaceShared DhcpServermutexDHCP serviceFeOxDBio_uring transportControlClientUnix Domain SocketControlServerTCP HTTP listenerBearer authenticationHTTP routerJSON serializationHTTP REST clients
+```mermaid
+flowchart LR
+    HTTP["HTTP client"] --> API
+    CLI["dhxtool (online)"] --> Control
+
+    subgraph Daemon["dhxpro daemon"]
+        API["HTTP API adapter"] -->|"Unix socket: protocol v1"| Control["Control server"]
+        Control --> State["DHCP server and state coordinator"]
+        DHCP["DHCP io_uring transport"] --> State
+        State --> Store[("FeOxDB")]
+    end
+
+    Peer["DHCP client or relay"] --> DHCP
+```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The HTTP API is an adapter, not another backend. It never accesses FeOxDB directly or independently modifies DHCP state. All management operations go through the existing versioned Unix domain control protocol. Reservation and lease listings retain the existing `io_uring` streaming transport.
 
