@@ -1,5 +1,15 @@
 # Agent rules
 
+# Mandatory Rust agent skill
+
+Before writing, reviewing, refactoring, or debugging Rust, read and follow
+`.agents/skills/rust-best-practices/SKILL.md` and its relevant references. Treat
+this BeautifulRust skill as mandatory for all Rust changes in this repository.
+Run `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings`,
+`cargo test`, and `cargo doc --no-deps` when the Rust toolchain is available;
+report any unavailable checks explicitly.
+
+
 ## Control protocol version
 
 `PROTOCOL_VERSION` in `src/control.rs` is fixed at `1`.

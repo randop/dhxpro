@@ -24,6 +24,7 @@
 
 pub mod admin;
 pub mod alloc;
+pub mod api;
 pub mod config;
 pub mod control;
 pub mod dhcp;
