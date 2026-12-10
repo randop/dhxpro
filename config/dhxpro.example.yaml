@@ -1,15 +1,23 @@
 # Example dhxpro configuration. Storage is a FeOxDB device file.
 # Create the parent directory before running `dhxtool preflight` or starting dhxpro.
 schema_version: 1
+
 storage:
   path: /var/lib/dhxpro/state.feox
   file_size_mib: 64
   max_memory_mib: 64
   hash_bits: 16
+
 # Optional local control socket used by `dhxtool` while the service is
 # running. Defaults to /run/dhxpro.sock. The path must be absolute.
-# control_socket: /run/dhxpro-admin.sock
+# control_socket: /run/dhxpro.sock
+
 authoritative: true
+
+# Optional: when `on`, adding or changing a reservation for a MAC moves that
+# MAC's live lease/offer in the subnet to the reserved address. Defaults to off.
+# reservation_bump: off
+
 subnets:
   - id: lan
     interface: eth0

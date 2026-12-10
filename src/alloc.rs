@@ -57,7 +57,7 @@ impl Blocked {
             Some(owner)
                 if owner.mac == mac
                     && owner.subnet_id == subnet.id
-                    && owner.role != OwnerRole::Decline =>
+                    && !matches!(owner.role, OwnerRole::Decline | OwnerRole::BumpHold) =>
             {
                 true
             }
@@ -257,6 +257,12 @@ fn reserved_offer(
         Some(owner) if owner.role == OwnerRole::Decline => {
             return Err(Error::state(format!(
                 "address {} for {mac} in subnet {:?} is quarantined after a decline until {}",
+                entry.ip, subnet.id, owner.expires_at
+            )))
+        }
+        Some(owner) if owner.role == OwnerRole::BumpHold => {
+            return Err(Error::state(format!(
+                "address {} in subnet {:?} is held after a reservation bump until {}",
                 entry.ip, subnet.id, owner.expires_at
             )))
         }
@@ -790,6 +796,11 @@ pub fn expire_state(
             break;
         }
         if !owner.is_expired_at(now) {
+            continue;
+        }
+        if owner.role == OwnerRole::BumpHold {
+            ops.push(JournalOp::delete(keys::ip_owner_key(owner.ip)));
+            cleaned += 1;
             continue;
         }
         let Some(mut record) = coordinator.lease(owner.mac)? else {

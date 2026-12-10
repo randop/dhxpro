@@ -109,6 +109,8 @@ pub enum OwnerRole {
     Lease,
     /// An address quarantined after a client-declared conflict.
     Decline,
+    /// An address held through its original lease or offer expiry after a bump.
+    BumpHold,
 }
 
 impl OwnerRole {
@@ -225,8 +227,8 @@ pub struct IpOwner {
     pub mac: MacAddr,
     /// Kind of claim.
     pub role: OwnerRole,
-    /// Binding generation copied from the lease entry. Cleanup only removes
-    /// an owner whose generation still matches the live binding.
+    /// Binding generation copied from the lease entry. Cleanup uses this to
+    /// distinguish the original binding from a newer one.
     pub generation: u64,
     /// `0` means the entry does not expire on its own (reservations).
     pub expires_at: u64,

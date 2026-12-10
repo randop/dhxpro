@@ -19,6 +19,9 @@ report any unavailable checks explicitly.
 - A bug fix, refactor, or feature in the control channel must keep the version at `1`.
 - If the user explicitly commands a change, update every reference together: `src/control.rs`, `ARCHITECTURE.md`, and the black-box expectation in `tests/cli.rs`.
 
+## Full end-to-end test suite
+`validator/scripts/run-e2e.sh`
+
 ## Commits
 
 Only commit when asked. Inspect `git status`, `git diff`, and `git diff --cached`

@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-10
+
+### Added
+- Added the optional top-level `reservation_bump` configuration key (`on` or `off`, default `off`). When set to `on`, adding a reservation for a MAC or changing an enabled reservation's address rectifies that MAC's live lease or offer in the subnet to use the new reservation IP, in the same journal mutation. The binding keeps its state and expiry; declined and expired bindings are not moved. With the default `off`, leases are left unchanged. The setting is shown by `dhxtool config-check` and documented in `config/dhxpro.example.yaml` and `ARCHITECTURE.md`.
+
+### Changed
+- `dhxtool status` now prints the control version on its own line as `control_version: 1`, matching the `key: value` style of the `pid`, `store` and `storage` lines that follow. The first line (`dhxpro <version>`) is unchanged, so existing first-line parsers keep working, and the control protocol version itself remains `1`. Updated the unit and black-box status expectations to the new format.
+- Documented `validator/scripts/run-e2e.sh` as the full end-to-end test suite in `AGENTS.md`.
+
+## [0.1.5] - 2026-12-09
+
+### Added
+- Bundled the BeautifulRust `rust-best-practices` agent skill under `.agents/skills/rust-best-practices/` and made following it mandatory for Rust changes in `AGENTS.md`, together with running `cargo fmt`, `cargo clippy`, `cargo test` and `cargo doc`.
+
+### Changed
+- Adopted the BeautifulRust lint configuration: added the `[lints]` tables to `Cargo.toml` and a `clippy.toml` (`all` and `pedantic` at warn, with selected allow overrides and test allowances), and brought the codebase into compliance. Public APIs are now documented, including `# Errors` and `# Panics` sections; helpers were extracted; `map_or` and `try_from` are preferred where pedantic lints require them; the remaining `unsafe` blocks gained `SAFETY` comments; public enums are marked `#[non_exhaustive]`; and visibility was tightened where appropriate.
+
+### Fixed
+- Fixed the end-to-end validator to normalize reservation MAC addresses (strip colons, lowercase) when verifying a seeded reservation was persisted, matching the MAC and IP on the same listing row regardless of colon-separated CLI formatting.
+- Configured the end-to-end validator to use a dedicated control socket inside its temporary working directory, avoiding permission errors in unprivileged CI environments.
+
+## [0.1.4] - 2026-12-07
+
+### Added
+- Added a CodeRabbit review configuration in `.coderabbit.yaml`, and documented the project's commit conventions in `AGENTS.md` (Conventional Commits, one logical change per commit, and the `Assisted-by` trailer).
+
+### Changed
+- Updated dependencies: `io-uring` 0.7.15 → 0.7.17, `postcard` 1.1.3 → 1.2.0, and `clap` 4.6.7 → 4.6.10.
+- Replaced the deprecated `serde_yaml` 0.9 with `yaml_serde` 0.10 for configuration parsing, including the error type carried by `Error::ConfigParse`.
+
 ## [0.1.3] - 2026-12-07
 
 ### Added

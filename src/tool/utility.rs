@@ -101,10 +101,8 @@ fn describe_status(status: &StatusReport, server_version: &str) -> String {
         )
     };
     [
-        format!(
-            "dhxpro {server_version} (control protocol {})",
-            status.protocol
-        ),
+        format!("dhxpro {server_version}"),
+        format!("control_version: {}", status.protocol),
         format!("pid: {}", status.pid),
         format!("store: {}", status.store_path),
         format!("storage: {storage}"),
@@ -191,7 +189,10 @@ mod tests {
             subnets: 2,
         };
         let text = describe_status(&status, "0.1.1");
-        assert!(text.contains("dhxpro 0.1.1 (control protocol 1)"), "{text}");
+        assert!(
+            text.starts_with("dhxpro 0.1.1\ncontrol_version: 1\npid: 42"),
+            "{text}"
+        );
         assert!(text.contains("pid: 42"), "{text}");
         assert!(text.contains("storage: healthy"), "{text}");
         assert!(text.contains("reservations: 3"), "{text}");

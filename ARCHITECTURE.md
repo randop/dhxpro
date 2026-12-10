@@ -210,7 +210,11 @@ See `config/dhxpro.example.yaml`. The schema defines storage sizing,
 authoritative mode, one or more subnets and optional relay mappings. The
 optional top-level `control_socket` key overrides the local management socket
 path; it must be absolute and defaults to `/run/dhxpro.sock`. Unix socket
-paths are limited to about 108 bytes, so keep any override short.
+paths are limited to about 108 bytes, so keep any override short. The
+optional top-level `reservation_bump` key (`on` or `off`, default `off`)
+controls whether adding or changing a reservation rectifies the MAC's
+existing lease to the reserved address (see "Reservation bump" under
+Reservations below).
 
 Each subnet has:
 
@@ -330,6 +334,90 @@ MAC input accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
 subnet CIDR and must not be the server identifier, a relay gateway, an
 exclusion, another reservation or a live dynamic lease. Disabled reservations
 remain stored but do not claim their address and are never allocated.
+
+### Reservation bump (`reservation_bump`)
+
+The optional top-level `reservation_bump: on` setting (default `off`; see
+Configuration above) makes reservation administration also rectify the
+MAC's existing DHCP binding. The decision lives in `lease_bump_ops` in
+`src/admin.rs`, shared by the online control path and the offline
+`dhxtool` path. Both paths first validate the subnet, the reservation
+address, and (on `add` and on address changes) that the new address is
+available under the `Reject` binding policy; a validation failure aborts
+before any journal write.
+
+Only two operations consider a bump: `reservation add` (the new entry is
+always enabled) and `reservation update` when the existing entry is
+enabled **and** the address actually changes. `enable`, `disable` and
+`remove` never bump, and neither do hostname-only or same-address
+updates or updates to a disabled reservation. When a bump fires, its
+operations join the reservation change in a single journal intent (see
+the journal protocol under Storage model), so a crash before retirement
+leaves the whole intent to be replayed at startup.
+
+```mermaid
+flowchart TD
+    A["dhxtool reservation add / update<br/>online via control socket, or offline under the store lock"]
+    B["admin::add / admin::update<br/>validate subnet, reservation IP, availability"]
+    C{"add (new enabled entry)?<br/>or update of an enabled reservation<br/>with a changed IP?"}
+    A --> B --> C
+    C -- "No" --> N1["No bump considered<br/>reservation write only;<br/>existing Lease/Offer owner preserved"]
+    C -- "Yes" --> D["lease_bump_ops (src/admin.rs)"]
+    D --> E{"reservation_bump: on?"}
+    E -- "No" --> N2["Empty bump_ops<br/>lease left exactly as it is"]
+    E -- "Yes" --> F{"Lease entry exists for<br/>this MAC in this subnet?"}
+    F -- "No" --> N2
+    F -- "Yes" --> G{"Entry IP != new IP, not Declined,<br/>and not expired (blocks_at now)?"}
+    G -- "No" --> N2
+    G -- "Yes" --> H["Rectify the entry in memory<br/>ip := new IP, generation += 1, updated_at := now<br/>state, start, expiry, client_id, hostname kept"]
+    H --> I["Put lease record<br/>Put ip-owner at new IP:<br/>Lease/Offer role, new generation, original expiry"]
+    I --> J{"Old-IP owner absent, or same MAC+subnet<br/>Reservation owner, or<br/>same MAC+subnet Lease/Offer at old generation?"}
+    J -- "Yes" --> K["Put ip-owner at old IP:<br/>BumpHold role, old generation, original expiry"]
+    J -- "No" --> L["Leave the unrelated old owner untouched<br/>no BumpHold is written"]
+    K --> M["Skip the separate Reservation owner at the new IP<br/>the bumped Lease/Offer owner supplies the claim"]
+    L --> M
+    N1 --> O
+    N2 --> N["Empty bump_ops: caller writes the normal<br/>Reservation owner at the new IP<br/>(unless a live Lease/Offer owner is preserved)"]
+    N --> O["One coordinator.apply journal intent:<br/>reservation put (+ old Reservation-owner delete on enabled update)<br/>+ any bump operations"]
+    M --> O
+```
+
+What a bump changes, and what happens afterwards:
+
+- **The binding itself** keeps its state (`Active` or `Offered`), start
+  time, expiry, client ID and hostname. Only `ip`, `generation`
+  (saturating `+1`) and `updated_at` change. A `Declined` entry is never
+  moved — its quarantine belongs to the old address — and an expired
+  entry does not block anything, so neither is rectified.
+- **The old address** keeps a separate `BumpHold` IP-owner entry
+  (`OwnerRole::BumpHold` in `src/model.rs`) carrying the pre-bump
+  generation and the original expiry, unless that entry would replace an
+  unrelated owner. The allocator treats a `BumpHold` as blocking the
+  address for everyone, and the periodic `expire_state` scan in
+  `src/alloc.rs` deletes only that owner entry at the original expiry —
+  independently of the bumped binding, so renewing or releasing the
+  moved lease at the new address neither extends nor clears the hold.
+  The integrity check treats `BumpHold`, like `Decline`, as a hold that
+  is independent of the current lease entry.
+- **The new address** is owned by the bumped binding as a `Lease` or
+  `Offer` owner, not as a permanent `Reservation` owner, for as long as
+  that binding lives. When it expires or is released, owner cleanup
+  restores the permanent `Reservation` owner (generation `+1`, no
+  expiry) if the enabled reservation still points at that address, and
+  deletes the owner entry otherwise.
+- **When no bump fires** (`reservation_bump: off`, no lease entry in the
+  subnet, the lease already at the reserved address, or a declined or
+  expired entry), the lease is left untouched and the caller writes the
+  normal `Reservation` owner at the new address. The reservation command
+  itself sends no DHCP packet; it only changes stored state, which the
+  client picks up on its next DISCOVER, REQUEST or renewal.
+
+For example, with `reservation_bump: on`, a MAC holding an active lease
+at `192.168.1.120` (generation 1, expiring at `T`) that is given a
+reservation at `192.168.1.111` ends up with its lease entry at
+`192.168.1.111`, generation 2, still expiring at `T`; an `ip-owner` entry
+for `192.168.1.111` in the `Lease` role, and a `BumpHold` entry for
+`192.168.1.120` that frees that address at `T`.
 
 Reservation and lease listings stream records over Unix sockets using
 io_uring. The client can cancel a stream, and `dhxtool` renders records
