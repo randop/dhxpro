@@ -6,9 +6,11 @@
 //! as the DHCP server. The offline path acquires the exclusive store lock, so
 //! it only runs while no service owns the store.
 //!
-//! Leases are written only by the DHCP state machine. `dhxtool` streams them
-//! directly from the storage coordinator in bounded pages, without sorting or
-//! buffering the complete listing.
+//! Leases are written by the DHCP state machine, with one exception: when
+//! `reservation_bump` is enabled, adding or changing a reservation also
+//! rectifies the MAC's live lease in that subnet to the reserved address.
+//! `dhxtool` streams leases directly from the storage coordinator in
+//! bounded pages, without sorting or buffering the complete listing.
 
 use std::net::Ipv4Addr;
 
@@ -17,12 +19,16 @@ use crate::error::{Error, Result};
 use crate::keys;
 use crate::mac::MacAddr;
 use crate::model::{
-    encode_record, IpOwner, JournalOp, OwnerRole, ReservationEntry, ReservationRecord,
+    encode_record, IpOwner, JournalOp, LeaseState, OwnerRole, ReservationEntry, ReservationRecord,
 };
 use crate::storage::StateCoordinator;
 
 /// Add an enabled reservation. Fails if the MAC already has an entry for the
-/// subnet, or if the address is not safe to reserve.///
+/// subnet, or if the address is not safe to reserve.
+///
+/// When `reservation_bump` is enabled, the MAC's live lease in the subnet is
+/// rectified to the reserved address in the same journal mutation.
+///
 /// # Errors
 ///
 /// Returns an error when the store fails or the input fails validation.
@@ -64,20 +70,31 @@ pub fn add(
     record
         .entries_by_subnet
         .insert(subnet_id.to_string(), entry);
-    let owner = reservation_owner(mac, subnet_id, ip, 1, now);
+    let bump_ops = lease_bump_ops(coordinator, config, mac, subnet_id, ip, now)?;
+    let mut ops = vec![JournalOp::put(
+        keys::reservation_key(mac),
+        encode_record(&record)?,
+    )];
+    if bump_ops.is_empty() {
+        // Without a bumped lease the permanent reservation owns the address.
+        // A bumped lease instead supplies its own Lease/Offer owner below.
+        ops.push(JournalOp::put(
+            keys::ip_owner_key(ip),
+            encode_record(&reservation_owner(mac, subnet_id, ip, 1, now))?,
+        ));
+    }
+    ops.extend(bump_ops);
 
-    coordinator.apply(
-        vec![
-            JournalOp::put(keys::reservation_key(mac), encode_record(&record)?),
-            JournalOp::put(keys::ip_owner_key(ip), encode_record(&owner)?),
-        ],
-        now,
-    )?;
+    coordinator.apply(ops, now)?;
     Ok(record)
 }
 
 /// Change the address (and optionally the hostname) of an existing
 /// reservation. The enabled/disabled state is preserved.
+///
+/// When `reservation_bump` is enabled and the reservation stays enabled,
+/// changing the address also rectifies the MAC's live lease in the subnet
+/// to the new address in the same journal mutation.
 ///
 /// # Errors
 ///
@@ -115,6 +132,12 @@ pub fn update(
         }
     }
 
+    let bump_ops = if existing.enabled && existing.ip != ip {
+        lease_bump_ops(coordinator, config, mac, subnet_id, ip, now)?
+    } else {
+        Vec::new()
+    };
+
     let mut ops = Vec::new();
     if existing.ip != ip && existing.enabled {
         if let Some(owner) = coordinator.owner(existing.ip)? {
@@ -145,7 +168,9 @@ pub fn update(
         .insert(subnet_id.to_string(), entry);
 
     let generation = current_owner_generation(coordinator, ip, mac)?.saturating_add(1);
-    if enabled {
+    if enabled && bump_ops.is_empty() {
+        // Without a bumped lease the permanent reservation owns the address.
+        // A bumped lease instead supplies its own Lease/Offer owner below.
         ops.push(JournalOp::put(
             keys::ip_owner_key(ip),
             encode_record(&reservation_owner(mac, subnet_id, ip, generation, now))?,
@@ -155,6 +180,7 @@ pub fn update(
         keys::reservation_key(mac),
         encode_record(&record)?,
     ));
+    ops.extend(bump_ops);
 
     coordinator.apply(ops, now)?;
     Ok(record)
@@ -366,6 +392,86 @@ fn ensure_available(
         }
     }
     Ok(())
+}
+
+/// Journal operations that rectify the MAC's live lease in `subnet_id` to
+/// `new_ip`, for use when `reservation_bump` is enabled. Returns no
+/// operations when the setting is off, when the MAC has no lease entry in
+/// the subnet, when the entry already uses `new_ip`, or when the entry is
+/// declined or expired (a decline quarantine belongs to the old address
+/// and must not move). A rectified entry keeps its state, timestamps and
+/// expiry; only its address, generation and `updated_at` change, and the
+/// IP-owner index follows it to `new_ip` as a Lease/Offer owner. The
+/// caller applies these operations in the same journal mutation as the
+/// reservation change, and skips its own reservation-owner entry at
+/// `new_ip` when this returns a non-empty list.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or a record cannot be
+/// encoded.
+fn lease_bump_ops(
+    coordinator: &StateCoordinator,
+    config: &Config,
+    mac: MacAddr,
+    subnet_id: &str,
+    new_ip: Ipv4Addr,
+    now: u64,
+) -> Result<Vec<JournalOp>> {
+    if !config.reservation_bump {
+        return Ok(Vec::new());
+    }
+    let Some(mut record) = coordinator.lease(mac)? else {
+        return Ok(Vec::new());
+    };
+    let Some(existing) = record.entries_by_subnet.get(subnet_id).cloned() else {
+        return Ok(Vec::new());
+    };
+    if existing.ip == new_ip || existing.state == LeaseState::Declined || !existing.blocks_at(now) {
+        return Ok(Vec::new());
+    }
+    let (role, expires_at) = match existing.state {
+        LeaseState::Active => (OwnerRole::Lease, existing.lease_expires_at),
+        LeaseState::Offered => (OwnerRole::Offer, existing.offer_expires_at),
+        // Declined entries never reach here; they were filtered out above.
+        LeaseState::Declined => return Ok(Vec::new()),
+    };
+
+    let mut entry = existing.clone();
+    entry.ip = new_ip;
+    entry.generation = existing.generation.saturating_add(1);
+    entry.updated_at = now;
+    record
+        .entries_by_subnet
+        .insert(subnet_id.to_string(), entry.clone());
+
+    let mut ops = vec![
+        JournalOp::put(keys::lease_key(mac), encode_record(&record)?),
+        JournalOp::put(
+            keys::ip_owner_key(new_ip),
+            encode_record(&IpOwner {
+                ip: new_ip,
+                subnet_id: subnet_id.to_string(),
+                mac,
+                role,
+                generation: entry.generation,
+                expires_at,
+                updated_at: now,
+            })?,
+        ),
+    ];
+    // Release the old address only when its owner entry still belongs to
+    // the binding being moved; a stale or foreign entry is left alone.
+    if let Some(owner) = coordinator.owner(existing.ip)? {
+        if owner.mac == mac
+            && owner.subnet_id == subnet_id
+            && owner.generation == existing.generation
+            && matches!(owner.role, OwnerRole::Lease | OwnerRole::Offer)
+        {
+            ops.push(JournalOp::delete(keys::ip_owner_key(existing.ip)));
+        }
+    }
+    Ok(ops)
 }
 
 fn reservation_owner(
@@ -640,5 +746,223 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("no reservation record"), "{error}");
+    }
+
+    fn config_with_reservation_bump(value: &str) -> Config {
+        let yaml = crate::config::example_config().replacen(
+            "authoritative: true",
+            &format!("authoritative: true\nreservation_bump: {value}"),
+            1,
+        );
+        Config::parse_str(&yaml).unwrap()
+    }
+
+    /// Write one lease binding for `mac` in subnet `lan`, with the matching
+    /// IP-owner entry, exactly as the DHCP state machine would leave it.
+    fn seed_lease(
+        coordinator: &mut StateCoordinator,
+        mac: MacAddr,
+        ip: Ipv4Addr,
+        state: LeaseState,
+        now: u64,
+    ) -> crate::model::LeaseEntry {
+        let (
+            lease_started_at,
+            lease_expires_at,
+            offer_expires_at,
+            declined_until,
+            role,
+            expires_at,
+        ) = match state {
+            LeaseState::Active => (now, now + 3600, 0, 0, OwnerRole::Lease, now + 3600),
+            LeaseState::Offered => (0, 0, now + 60, 0, OwnerRole::Offer, now + 60),
+            LeaseState::Declined => (now, 0, 0, now + 3600, OwnerRole::Decline, now + 3600),
+        };
+        let entry = crate::model::LeaseEntry {
+            subnet_id: "lan".to_string(),
+            ip,
+            client_id: None,
+            hostname: None,
+            state,
+            lease_started_at,
+            lease_expires_at,
+            offer_expires_at,
+            declined_until,
+            generation: 1,
+            updated_at: now,
+        };
+        let mut lease = crate::model::LeaseRecord {
+            mac,
+            ..Default::default()
+        };
+        lease
+            .entries_by_subnet
+            .insert("lan".to_string(), entry.clone());
+        coordinator
+            .apply(
+                vec![
+                    JournalOp::put(keys::lease_key(mac), encode_record(&lease).unwrap()),
+                    JournalOp::put(
+                        keys::ip_owner_key(ip),
+                        encode_record(&IpOwner {
+                            ip,
+                            subnet_id: "lan".to_string(),
+                            mac,
+                            role,
+                            generation: entry.generation,
+                            expires_at,
+                            updated_at: now,
+                        })
+                        .unwrap(),
+                    ),
+                ],
+                now,
+            )
+            .unwrap();
+        entry
+    }
+
+    #[test]
+    fn reservation_bump_off_leaves_existing_lease_alone() {
+        let (config, mut coordinator, mac, ip) = setup();
+        assert!(!config.reservation_bump);
+        let now = 1000;
+        let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+        seed_lease(&mut coordinator, mac, old_ip, LeaseState::Active, now);
+
+        add(&mut coordinator, &config, mac, "lan", ip, None, now).unwrap();
+
+        let lease = coordinator.lease(mac).unwrap().unwrap();
+        let entry = &lease.entries_by_subnet["lan"];
+        assert_eq!(entry.ip, old_ip);
+        assert_eq!(entry.generation, 1);
+        assert_eq!(
+            coordinator.owner(old_ip).unwrap().unwrap().role,
+            OwnerRole::Lease
+        );
+        assert_eq!(
+            coordinator.owner(ip).unwrap().unwrap().role,
+            OwnerRole::Reservation
+        );
+        let problems = coordinator.integrity_report(&config, now).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn reservation_bump_on_add_rectifies_active_lease() {
+        let config = config_with_reservation_bump("on");
+        let mut coordinator = StateCoordinator::open_memory().unwrap();
+        coordinator.prepare_subnets(&config, 1000).unwrap();
+        let mac = MacAddr::parse("aabbccddee01").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 111);
+        let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+        let seeded = seed_lease(&mut coordinator, mac, old_ip, LeaseState::Active, 1000);
+
+        add(&mut coordinator, &config, mac, "lan", ip, None, 1100).unwrap();
+
+        let lease = coordinator.lease(mac).unwrap().unwrap();
+        let entry = &lease.entries_by_subnet["lan"];
+        assert_eq!(entry.ip, ip);
+        assert_eq!(entry.state, LeaseState::Active);
+        assert_eq!(entry.generation, seeded.generation + 1);
+        assert_eq!(entry.lease_started_at, seeded.lease_started_at);
+        assert_eq!(entry.lease_expires_at, seeded.lease_expires_at);
+        assert_eq!(entry.updated_at, 1100);
+        let owner = coordinator.owner(ip).unwrap().unwrap();
+        assert_eq!(owner.role, OwnerRole::Lease);
+        assert_eq!(owner.generation, entry.generation);
+        assert_eq!(owner.expires_at, entry.lease_expires_at);
+        assert!(coordinator.owner(old_ip).unwrap().is_none());
+        let problems = coordinator.integrity_report(&config, 1100).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn reservation_bump_on_update_rectifies_active_lease() {
+        let off = config_with_reservation_bump("off");
+        let on = config_with_reservation_bump("on");
+        let mut coordinator = StateCoordinator::open_memory().unwrap();
+        coordinator.prepare_subnets(&off, 1000).unwrap();
+        let mac = MacAddr::parse("aabbccddee01").unwrap();
+        let first_ip = Ipv4Addr::new(192, 168, 1, 111);
+        let second_ip = Ipv4Addr::new(192, 168, 1, 113);
+        let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+        seed_lease(&mut coordinator, mac, old_ip, LeaseState::Active, 1000);
+        // Reserve another address first while the bump is off: the lease
+        // stays on its dynamic address.
+        add(&mut coordinator, &off, mac, "lan", first_ip, None, 1000).unwrap();
+        assert_eq!(
+            coordinator.lease(mac).unwrap().unwrap().entries_by_subnet["lan"].ip,
+            old_ip
+        );
+
+        update(&mut coordinator, &on, mac, "lan", second_ip, None, 1100).unwrap();
+
+        let entry = &coordinator.lease(mac).unwrap().unwrap().entries_by_subnet["lan"];
+        assert_eq!(entry.ip, second_ip);
+        assert_eq!(entry.generation, 2, "{entry:?}");
+        assert_eq!(
+            coordinator.owner(second_ip).unwrap().unwrap().role,
+            OwnerRole::Lease
+        );
+        assert!(coordinator.owner(first_ip).unwrap().is_none());
+        assert!(coordinator.owner(old_ip).unwrap().is_none());
+        let problems = coordinator.integrity_report(&on, 1100).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn reservation_bump_on_rectifies_offered_lease() {
+        let config = config_with_reservation_bump("on");
+        let mut coordinator = StateCoordinator::open_memory().unwrap();
+        coordinator.prepare_subnets(&config, 1000).unwrap();
+        let mac = MacAddr::parse("aabbccddee01").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 111);
+        let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+        let seeded = seed_lease(&mut coordinator, mac, old_ip, LeaseState::Offered, 1000);
+
+        add(&mut coordinator, &config, mac, "lan", ip, None, 1010).unwrap();
+
+        let lease = coordinator.lease(mac).unwrap().unwrap();
+        let entry = &lease.entries_by_subnet["lan"];
+        assert_eq!(entry.ip, ip);
+        assert_eq!(entry.state, LeaseState::Offered);
+        assert_eq!(entry.offer_expires_at, seeded.offer_expires_at);
+        let owner = coordinator.owner(ip).unwrap().unwrap();
+        assert_eq!(owner.role, OwnerRole::Offer);
+        assert_eq!(owner.generation, entry.generation);
+        assert_eq!(owner.expires_at, entry.offer_expires_at);
+        assert!(coordinator.owner(old_ip).unwrap().is_none());
+        let problems = coordinator.integrity_report(&config, 1010).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn reservation_bump_on_skips_declined_lease() {
+        let config = config_with_reservation_bump("on");
+        let mut coordinator = StateCoordinator::open_memory().unwrap();
+        coordinator.prepare_subnets(&config, 1000).unwrap();
+        let mac = MacAddr::parse("aabbccddee01").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 111);
+        let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+        seed_lease(&mut coordinator, mac, old_ip, LeaseState::Declined, 1000);
+
+        add(&mut coordinator, &config, mac, "lan", ip, None, 1010).unwrap();
+
+        let lease = coordinator.lease(mac).unwrap().unwrap();
+        let entry = &lease.entries_by_subnet["lan"];
+        assert_eq!(entry.ip, old_ip);
+        assert_eq!(entry.state, LeaseState::Declined);
+        assert_eq!(entry.generation, 1);
+        assert_eq!(
+            coordinator.owner(old_ip).unwrap().unwrap().role,
+            OwnerRole::Decline
+        );
+        assert_eq!(
+            coordinator.owner(ip).unwrap().unwrap().role,
+            OwnerRole::Reservation
+        );
+        let problems = coordinator.integrity_report(&config, 1010).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
     }
 }

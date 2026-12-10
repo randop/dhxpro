@@ -204,6 +204,10 @@ pub struct Config {
     pub control_socket: Option<PathBuf>,
     /// Whether this server is authoritative for its subnets.
     pub authoritative: bool,
+    /// Whether adding or changing a reservation rectifies the MAC's
+    /// existing lease in that subnet to use the reserved address.
+    /// Defaults to `false` (`reservation_bump: off`).
+    pub reservation_bump: bool,
     /// All subnets, in configuration order.
     pub subnets: Vec<SubnetConfig>,
     /// All relay mappings, in configuration order.
@@ -325,8 +329,9 @@ impl Config {
         let mut lines = vec![
             self.summary(),
             format!(
-                "authoritative: {}; storage: {} ({} MiB file, {} MiB memory, hash bits {})",
+                "authoritative: {}; reservation_bump: {}; storage: {} ({} MiB file, {} MiB memory, hash bits {})",
                 self.authoritative,
+                if self.reservation_bump { "on" } else { "off" },
                 self.storage.path.display(),
                 self.storage.file_size_mib,
                 self.storage.max_memory_mib,
@@ -373,6 +378,7 @@ impl Config {
 
         let storage = validate_storage(&raw.storage)?;
         let control_socket = validate_control_socket(raw.control_socket)?;
+        let reservation_bump = parse_reservation_bump(raw.reservation_bump.as_deref())?;
         let mut subnets = Vec::with_capacity(raw.subnets.len());
         let mut subnet_index = HashMap::new();
         let mut server_ids: HashMap<Ipv4Addr, String> = HashMap::new();
@@ -424,6 +430,7 @@ impl Config {
             storage,
             control_socket,
             authoritative: raw.authoritative,
+            reservation_bump,
             subnets,
             relays,
             subnet_index,
@@ -801,6 +808,22 @@ fn validate_subnet_timing(
     Ok(())
 }
 
+/// Map the optional `reservation_bump` setting to a boolean. Absent and
+/// `"off"` mean disabled; `"on"` means enabled.
+///
+/// # Errors
+///
+/// Returns an error for any value other than `"on"` or `"off"`.
+fn parse_reservation_bump(raw: Option<&str>) -> Result<bool> {
+    match raw {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(other) => Err(Error::config(format!(
+            "reservation_bump must be \"on\" or \"off\", got {other:?}"
+        ))),
+    }
+}
+
 /// Map the strategy name to its typed form.
 ///
 /// # Errors
@@ -918,6 +941,8 @@ struct RawConfig {
     control_socket: Option<String>,
     #[serde(default = "default_true")]
     authoritative: bool,
+    #[serde(default)]
+    reservation_bump: Option<String>,
     subnets: Vec<RawSubnet>,
     #[serde(default)]
     relays: Vec<RawRelay>,
@@ -999,7 +1024,9 @@ mod tests {
         // summary, storage line, control socket, two subnets, one relay mapping.
         assert_eq!(lines.len(), 6, "{details}");
         assert_eq!(lines[0], config.summary());
-        assert!(lines[1].starts_with("authoritative: true; storage: /var/lib/dhxpro/state.feox"));
+        assert!(lines[1].starts_with(
+            "authoritative: true; reservation_bump: off; storage: /var/lib/dhxpro/state.feox"
+        ));
         assert_eq!(lines[2], "control socket: /run/dhxpro.sock");
         assert!(lines[3].starts_with("subnet \"lan\": 192.168.1.0/24 on eth0; server 192.168.1.1;"));
         assert!(lines[3].contains("range 192.168.1.100..=192.168.1.200; strategy incremental;"));
@@ -1319,6 +1346,49 @@ mod tests {
             );
             let error = Config::parse_str(&yaml).unwrap_err().to_string();
             assert!(error.contains("control_socket"), "{error}");
+        }
+    }
+
+    #[test]
+    fn reservation_bump_defaults_to_off() {
+        let config = Config::parse_str(&valid_yaml()).unwrap();
+        assert!(!config.reservation_bump);
+    }
+
+    #[test]
+    fn reservation_bump_accepts_on_and_off() {
+        for (value, expected) in [("on", true), ("off", false)] {
+            let yaml = mutate(
+                &valid_yaml(),
+                "authoritative: true",
+                &format!("authoritative: true\nreservation_bump: {value}"),
+            );
+            let config = Config::parse_str(&yaml).unwrap();
+            assert_eq!(config.reservation_bump, expected, "value {value}");
+            let rendered = if expected { "on" } else { "off" };
+            assert!(
+                config
+                    .details()
+                    .contains(&format!("reservation_bump: {rendered}")),
+                "{}",
+                config.details()
+            );
+        }
+    }
+
+    #[test]
+    fn reservation_bump_rejects_other_values() {
+        for value in ["yes", "true", "1", "enabled", ""] {
+            let yaml = mutate(
+                &valid_yaml(),
+                "authoritative: true",
+                &format!("authoritative: true\nreservation_bump: {value:?}"),
+            );
+            let error = Config::parse_str(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains("reservation_bump"),
+                "value {value:?}: {error}"
+            );
         }
     }
 

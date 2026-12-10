@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 use dhxpro::config::Config;
-use dhxpro::control::ControlServer;
+use dhxpro::control::{ControlServer, PROTOCOL_VERSION};
 use dhxpro::keys;
 use dhxpro::mac::MacAddr;
 use dhxpro::model::{
@@ -87,6 +87,20 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("dhxtool stdout is UTF-8")
+    }
+
+    /// Rewrite the fixture configuration with `reservation_bump: on`.
+    /// Call before starting the service or running the tool against a
+    /// seeded lease.
+    fn enable_reservation_bump(&self) {
+        let text = std::fs::read_to_string(&self.config).expect("read test configuration");
+        let updated = text.replacen(
+            "authoritative: true",
+            "authoritative: true\nreservation_bump: on",
+            1,
+        );
+        assert_ne!(updated, text, "fixture config lost its authoritative line");
+        std::fs::write(&self.config, updated).expect("enable reservation_bump");
     }
 
     /// Run dhxtool, require failure and return stderr.
@@ -179,6 +193,47 @@ fn seed_lease(fx: &Fixture, mac: &str, subnet: &str, ip: Ipv4Addr, hostname: &st
             now,
         )
         .expect("seed lease journal");
+}
+
+#[test]
+fn reservation_bump_rectifies_the_lease_through_the_tool() {
+    let fx = Fixture::new();
+    fx.enable_reservation_bump();
+    let mac = "AA:BB:CC:DD:EE:07";
+    let old_ip = Ipv4Addr::new(192, 168, 1, 120);
+    seed_lease(&fx, mac, "lan", old_ip, "bump-host");
+
+    // Offline add: the existing lease moves to the reserved address.
+    fx.tool_ok(&[
+        "reservation",
+        "add",
+        "--mac",
+        mac,
+        "--subnet",
+        "lan",
+        "--ip",
+        "192.168.1.111",
+    ]);
+    let listing = fx.tool_ok(&["lease", "list"]);
+    assert!(listing.contains("aa:bb:cc:dd:ee:07"), "{listing}");
+    assert!(listing.contains("192.168.1.111"), "{listing}");
+    assert!(!listing.contains("192.168.1.120"), "{listing}");
+
+    // Online update: the lease follows the reservation to its new address.
+    let (_server, _control) = running_service(&fx);
+    fx.tool_ok(&[
+        "reservation",
+        "update",
+        "--mac",
+        mac,
+        "--subnet",
+        "lan",
+        "--ip",
+        "192.168.1.112",
+    ]);
+    let listing = fx.tool_ok(&["lease", "list"]);
+    assert!(listing.contains("192.168.1.112"), "{listing}");
+    assert!(!listing.contains("192.168.1.111"), "{listing}");
 }
 
 #[test]
@@ -393,7 +448,14 @@ fn reservation_commands_use_the_running_service_control_socket() {
     assert!(listing.contains("disabled"), "{listing}");
 
     let status = fx.tool_ok(&["status"]);
-    assert!(status.contains("control protocol 1"), "{status}");
+    assert!(
+        status.starts_with(&format!(
+            "dhxpro {}\ncontrol_version: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION
+        )),
+        "{status}"
+    );
     assert!(
         status.contains(&format!("pid: {}", std::process::id())),
         "{status}"

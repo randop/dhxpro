@@ -210,7 +210,10 @@ See `config/dhxpro.example.yaml`. The schema defines storage sizing,
 authoritative mode, one or more subnets and optional relay mappings. The
 optional top-level `control_socket` key overrides the local management socket
 path; it must be absolute and defaults to `/run/dhxpro.sock`. Unix socket
-paths are limited to about 108 bytes, so keep any override short.
+paths are limited to about 108 bytes, so keep any override short. The
+optional top-level `reservation_bump` key (`on` or `off`, default `off`)
+controls whether adding or changing a reservation rectifies the MAC's
+existing lease to the reserved address (see Reservations below).
 
 Each subnet has:
 
@@ -330,6 +333,14 @@ MAC input accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
 subnet CIDR and must not be the server identifier, a relay gateway, an
 exclusion, another reservation or a live dynamic lease. Disabled reservations
 remain stored but do not claim their address and are never allocated.
+
+With `reservation_bump: on`, adding a reservation for a MAC — or changing
+an enabled reservation's address — also rectifies that MAC's live lease or
+offer in the subnet to the new reserved address, in the same journal
+mutation as the reservation change. The binding keeps its state, start
+time and expiry; only its address and generation change, and the IP-owner
+index follows it. Declined and expired bindings are not moved, and with
+the default `reservation_bump: off` leases are left exactly as they are.
 
 Reservation and lease listings stream records over Unix sockets using
 io_uring. The client can cancel a stream, and `dhxtool` renders records
