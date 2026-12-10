@@ -334,13 +334,21 @@ subnet CIDR and must not be the server identifier, a relay gateway, an
 exclusion, another reservation or a live dynamic lease. Disabled reservations
 remain stored but do not claim their address and are never allocated.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d1aa368c80a50de583646bbe720d4b35bbc4ddd0f7e11fc3fde9de47156b31a8 -->
+
 With `reservation_bump: on`, adding a reservation for a MAC — or changing
 an enabled reservation's address — also rectifies that MAC's live lease or
 offer in the subnet to the new reserved address, in the same journal
 mutation as the reservation change. The binding keeps its state, start
 time and expiry; only its address and generation change, and the IP-owner
-index follows it. Declined and expired bindings are not moved, and with
-the default `reservation_bump: off` leases are left exactly as they are.
+index follows it. A separate owner entry holds the old address for the same
+MAC and generation until the original lease or offer expires. Declined and
+expired bindings are not moved. With the default `reservation_bump: off`,
+leases are left exactly as they are.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Reservation and lease listings stream records over Unix sockets using
 io_uring. The client can cancel a stream, and `dhxtool` renders records
