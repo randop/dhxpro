@@ -11,7 +11,6 @@
 //! defensive scan of enabled reservations is also performed so a missing
 //! owner-index entry cannot silently hand out a reserved address.
 
-use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use rand::Rng;
@@ -36,72 +35,39 @@ pub struct Offer {
     pub reused: bool,
 }
 
-struct Blocked {
-    owners: HashMap<Ipv4Addr, IpOwner>,
-    reserved_elsewhere: HashMap<Ipv4Addr, MacAddr>,
+/// The live (unexpired) owner of `ip` within `subnet`, from the in-memory index.
+fn live_owner<'a>(
+    coordinator: &'a StateCoordinator,
+    subnet: &SubnetConfig,
+    ip: Ipv4Addr,
+    now: u64,
+) -> Result<Option<&'a IpOwner>> {
+    Ok(coordinator
+        .index()?
+        .owner(ip)
+        .filter(|owner| owner.subnet_id == subnet.id && !owner.is_expired_at(now)))
 }
 
-impl Blocked {
-    fn eligible(&self, subnet: &SubnetConfig, ip: Ipv4Addr, mac: MacAddr, now: u64) -> bool {
-        if !subnet.is_dynamic_candidate(ip) {
-            return false;
-        }
-        if let Some(owner_mac) = self.reserved_elsewhere.get(&ip) {
-            if *owner_mac != mac {
-                return false;
-            }
-        }
-        match self.owners.get(&ip) {
-            None => true,
-            // The requesting client's own live binding is reusable.
-            Some(owner)
-                if owner.mac == mac
-                    && owner.subnet_id == subnet.id
-                    && owner.role != OwnerRole::Decline =>
-            {
-                true
-            }
-            // Expired owners no longer reserve the address; cleanup will
-            // remove the index entry lazily.
-            Some(owner) if owner.is_expired_at(now) => true,
-            Some(_) => false,
-        }
-    }
-}
-
-fn load_blocked(
+/// True when `ip` can be offered to `mac` right now.
+fn eligible(
     coordinator: &StateCoordinator,
     subnet: &SubnetConfig,
-    requester: MacAddr,
+    ip: Ipv4Addr,
+    mac: MacAddr,
     now: u64,
-) -> Result<Blocked> {
-    let mut owners = HashMap::new();
-    for owner in coordinator.owners()? {
-        if owner.subnet_id != subnet.id {
-            continue;
-        }
-        if owner.is_expired_at(now) {
-            continue;
-        }
-        owners.insert(owner.ip, owner);
+) -> Result<bool> {
+    if !subnet.is_dynamic_candidate(ip) {
+        return Ok(false);
     }
-
-    let mut reserved_elsewhere = HashMap::new();
-    for record in coordinator.reservations()? {
-        let Some(entry) = record.entries_by_subnet.get(&subnet.id) else {
-            continue;
-        };
-        if !entry.enabled || record.mac == requester {
-            continue;
-        }
-        if subnet.is_valid_reservation_ip(entry.ip) {
-            reserved_elsewhere.insert(entry.ip, record.mac);
-        }
+    if subnet.is_valid_reservation_ip(ip)
+        && coordinator.index()?.reserved_for_other(&subnet.id, ip, mac)
+    {
+        return Ok(false);
     }
-
-    Ok(Blocked {
-        owners,
-        reserved_elsewhere,
+    Ok(match live_owner(coordinator, subnet, ip, now)? {
+        None => true,
+        // The requesting client's own live binding is reusable.
+        Some(owner) => owner.mac == mac && owner.role != OwnerRole::Decline,
     })
 }
 
@@ -152,7 +118,7 @@ pub fn offer_address(
         }
     }
 
-    let blocked = load_blocked(coordinator, subnet, mac, now)?;
+    coordinator.ensure_index()?;
 
     // 2. Honor an enabled fixed reservation.
     if let Some(offer) = reserved_offer(
@@ -163,7 +129,6 @@ pub fn offer_address(
         client_id,
         hostname,
         now,
-        &blocked,
     )? {
         return Ok(Some(offer));
     }
@@ -171,9 +136,11 @@ pub fn offer_address(
     // 3. Run the configured allocator.
     let ip = match subnet.allocation_strategy {
         crate::config::AllocationStrategy::Incremental => {
-            next_incremental(coordinator, subnet, mac, now, &blocked)?
+            next_incremental(coordinator, subnet, mac, now)?
         }
-        crate::config::AllocationStrategy::Random => next_random(subnet, mac, now, &blocked, rng)?,
+        crate::config::AllocationStrategy::Random => {
+            next_random(coordinator, subnet, mac, now, rng)?
+        }
     };
     let Some(ip) = ip else {
         return Ok(None);
@@ -235,7 +202,6 @@ fn reserved_offer(
     client_id: Option<&[u8]>,
     hostname: Option<&str>,
     now: u64,
-    blocked: &Blocked,
 ) -> Result<Option<Offer>> {
     let Some(reservation) = coordinator.reservation(mac)? else {
         return Ok(None);
@@ -253,7 +219,7 @@ fn reserved_offer(
             subnet.id, entry.ip, subnet.cidr
         )));
     }
-    match blocked.owners.get(&entry.ip) {
+    match live_owner(coordinator, subnet, entry.ip, now)? {
         Some(owner) if owner.role == OwnerRole::Decline => {
             return Err(Error::state(format!(
                 "address {} for {mac} in subnet {:?} is quarantined after a decline until {}",
@@ -381,12 +347,11 @@ fn next_incremental(
     subnet: &SubnetConfig,
     mac: MacAddr,
     now: u64,
-    blocked: &Blocked,
 ) -> Result<Option<Ipv4Addr>> {
     let start = current_cursor(coordinator, subnet)?;
     let mut candidate = start;
     loop {
-        if blocked.eligible(subnet, candidate, mac, now) {
+        if eligible(coordinator, subnet, candidate, mac, now)? {
             return Ok(Some(candidate));
         }
         candidate = subnet.next_cursor(candidate);
@@ -397,10 +362,10 @@ fn next_incremental(
 }
 
 fn next_random(
+    coordinator: &StateCoordinator,
     subnet: &SubnetConfig,
     mac: MacAddr,
     now: u64,
-    blocked: &Blocked,
     rng: &mut impl Rng,
 ) -> Result<Option<Ipv4Addr>> {
     let span = subnet.range_len();
@@ -409,7 +374,7 @@ fn next_random(
     let end = u32::from(subnet.range_end);
     for _ in 0..attempts {
         let candidate = Ipv4Addr::from(rng.random_range(start..=end));
-        if blocked.eligible(subnet, candidate, mac, now) {
+        if eligible(coordinator, subnet, candidate, mac, now)? {
             return Ok(Some(candidate));
         }
     }
@@ -417,7 +382,7 @@ fn next_random(
     // Bounded attempts failed: scan the whole range for a free address.
     let mut candidate = subnet.range_start;
     loop {
-        if blocked.eligible(subnet, candidate, mac, now) {
+        if eligible(coordinator, subnet, candidate, mac, now)? {
             return Ok(Some(candidate));
         }
         if candidate == subnet.range_end {
@@ -785,12 +750,11 @@ pub fn expire_state(
 ) -> Result<usize> {
     let mut ops = Vec::new();
     let mut cleaned = 0;
-    for owner in coordinator.owners()? {
+    coordinator.ensure_index()?;
+    let expired = coordinator.index()?.expired(now, max_operations);
+    for owner in expired {
         if ops.len() >= max_operations {
             break;
-        }
-        if !owner.is_expired_at(now) {
-            continue;
         }
         let Some(mut record) = coordinator.lease(owner.mac)? else {
             ops.push(owner_cleanup_op(coordinator, &owner, now)?);
@@ -886,6 +850,34 @@ subnets:
 
     fn mac(bytes: [u8; 6]) -> MacAddr {
         MacAddr::new(bytes)
+    }
+
+    #[test]
+    fn index_stays_consistent_with_the_store() {
+        let config = config_for("incremental", "192.168.1.100", "192.168.1.110", 3600);
+        let subnet = config.subnet("lan").unwrap();
+        let mut coordinator = setup(&config);
+        coordinator.ensure_index().unwrap();
+        let mut rng = SmallRng::seed_from_u64(1);
+        for n in 0..5u8 {
+            let m = mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, n]);
+            offer_address(&mut coordinator, subnet, m, None, None, 1000, &mut rng)
+                .unwrap()
+                .unwrap();
+        }
+        let stored = coordinator.owners().unwrap();
+        assert_eq!(stored.len(), 5);
+        assert_eq!(coordinator.index().unwrap().owner_count(), 5);
+        for owner in &stored {
+            assert_eq!(coordinator.index().unwrap().owner(owner.ip), Some(owner));
+        }
+        assert_eq!(coordinator.next_expiry().unwrap(), Some(1030));
+
+        // Everything is past its 30 s offer hold: cleanup must empty both views.
+        expire_state(&mut coordinator, 5000, 256).unwrap();
+        assert!(coordinator.owners().unwrap().is_empty());
+        assert_eq!(coordinator.index().unwrap().owner_count(), 0);
+        assert_eq!(coordinator.next_expiry().unwrap(), None);
     }
 
     #[test]

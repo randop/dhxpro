@@ -24,6 +24,7 @@ use crate::model::{
     encode_record, IpOwner, JournalIntent, JournalOp, LeaseRecord, OwnerRole, ReservationRecord,
     SubnetMeta,
 };
+use crate::storage::index::StateIndex;
 use crate::storage::repo::{LeaseScan, Repo, StoreOptions};
 
 /// Any wall clock before 2020-01-01 is treated as invalid. Starting with a
@@ -158,6 +159,9 @@ pub struct StateCoordinator {
     health: StoreHealth,
     next_sequence: u64,
     faults: VecDeque<Fault>,
+    /// Lazily loaded write-through index; `None` until first needed and
+    /// after any failed journal run (rebuilt from the store on demand).
+    index: Option<StateIndex>,
 }
 
 impl StateCoordinator {
@@ -179,6 +183,7 @@ impl StateCoordinator {
             health: StoreHealth::Healthy,
             next_sequence: 1,
             faults: VecDeque::new(),
+            index: None,
         };
 
         let intents = coordinator.repo.intents()?;
@@ -240,6 +245,7 @@ impl StateCoordinator {
         };
         intent.validate()?;
         if let Err(error) = self.run_journal(&intent) {
+            self.index = None;
             self.health = StoreHealth::Unhealthy(error.to_string());
             return Err(error);
         }
@@ -285,11 +291,58 @@ impl StateCoordinator {
         Ok(())
     }
 
-    fn apply_op(&self, op: &JournalOp) -> Result<()> {
+    fn apply_op(&mut self, op: &JournalOp) -> Result<()> {
         match op {
-            JournalOp::Put { key, value } => self.repo.put_raw(key, value),
-            JournalOp::Delete { key } => self.repo.delete_raw(key),
+            JournalOp::Put { key, value } => self.repo.put_raw(key, value)?,
+            JournalOp::Delete { key } => self.repo.delete_raw(key)?,
         }
+        if let Some(index) = self.index.as_mut() {
+            let mirrored = match op {
+                JournalOp::Put { key, value } => index.apply_put(key, value),
+                JournalOp::Delete { key } => index.apply_delete(key),
+            };
+            if mirrored.is_err() {
+                // Drop the index; it is rebuilt (and the problem surfaced)
+                // from the store on the next read.
+                self.index = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the in-memory owner/reservation index if it is not loaded yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be scanned or a record is malformed.
+    pub fn ensure_index(&mut self) -> Result<()> {
+        if self.index.is_none() {
+            let owners = self.repo.owners()?;
+            let reservations = self.repo.reservations()?;
+            self.index = Some(StateIndex::build(owners, reservations));
+        }
+        Ok(())
+    }
+
+    /// The loaded index. Call [`Self::ensure_index`] first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index has not been loaded.
+    pub fn index(&self) -> Result<&StateIndex> {
+        self.index
+            .as_ref()
+            .ok_or_else(|| Error::state("state index is not loaded"))
+    }
+
+    /// Earliest owner expiry, loading the index on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index cannot be loaded.
+    pub fn next_expiry(&mut self) -> Result<Option<u64>> {
+        self.ensure_index()?;
+        Ok(self.index()?.first_expiry())
     }
 
     /// Replay every pending intent in sequence order. Returns the number of
