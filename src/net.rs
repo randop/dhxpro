@@ -225,9 +225,28 @@ fn socket_port(fd: RawFd) -> io::Result<u16> {
 }
 
 fn interface_name(ifindex: u32) -> Option<String> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if ifindex == 0 {
         return None;
     }
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(i, _)| *i == ifindex)
+            .map(|(_, n)| n.clone())
+    }) {
+        return Some(hit);
+    }
+    let resolved = interface_name_uncached(ifindex);
+    if let Some(name) = &resolved {
+        CACHE.with(|c| c.borrow_mut().push((ifindex, name.clone())));
+    }
+    resolved
+}
+
+fn interface_name_uncached(ifindex: u32) -> Option<String> {
     let mut buffer = [0u8; libc::IF_NAMESIZE + 1];
     // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes into
     // `buffer`, which holds IF_NAMESIZE + 1 bytes; it reads only `ifindex`.

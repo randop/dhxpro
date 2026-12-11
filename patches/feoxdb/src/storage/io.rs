@@ -268,7 +268,6 @@ impl DiskIO {
 
             // Create io_uring instance
             let ring: Option<IoUring> = IoUring::builder()
-                .setup_sqpoll(IOURING_SQPOLL_IDLE_MS)
                 .build(IOURING_QUEUE_SIZE)
                 .ok();
 

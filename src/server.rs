@@ -12,6 +12,15 @@
     reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
 )]
 
+macro_rules! eprintln {
+    ($($a:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($a)*);
+        line.push('\n');
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }};
+}
+
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use rand::rngs::SmallRng;

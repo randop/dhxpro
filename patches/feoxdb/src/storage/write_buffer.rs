@@ -388,36 +388,7 @@ impl WriteBuffer {
             self.worker_handles.get_mut().push(handle);
         }
 
-        // Start periodic flush coordinator
-        let worker_channels = self.worker_channels.clone();
-        let shutdown = self.shutdown.clone();
-        let sharded_buffers = self.sharded_buffers.clone();
-        let retirement_queue = Arc::clone(&self.retirement_queue);
-
-        let periodic_handle = thread::spawn(move || {
-            let interval = WRITE_BUFFER_FLUSH_INTERVAL;
-
-            while !shutdown.load(Ordering::Acquire) {
-                thread::sleep(interval);
-
-                let retirements_pending = !retirement_queue.pending.lock().is_empty();
-                for (worker_id, channel) in worker_channels.iter().enumerate() {
-                    let pending = (worker_id..sharded_buffers.len())
-                        .step_by(worker_channels.len())
-                        .any(|shard_id| {
-                            sharded_buffers[shard_id].count.load(Ordering::Relaxed) > 0
-                        });
-                    if pending || (worker_id == 0 && retirements_pending) {
-                        let _ = channel.try_send(FlushRequest {
-                            response: None,
-                            defer_retirements: false,
-                        });
-                    }
-                }
-            }
-        });
-
-        *self.periodic_flush_handle.get_mut() = Some(periodic_handle);
+        // EXPERIMENT: periodic flush thread removed (dhxpro flushes explicitly).
     }
 
     /// Force flush and wait for completion
@@ -495,6 +466,9 @@ impl WriteBuffer {
     pub(crate) fn finish_shutdown(&self) {
         // Ensure shutdown flag is set
         self.shutdown.store(true, Ordering::Release);
+        for ch in &self.worker_channels {
+            let _ = ch.try_send(FlushRequest { response: None, defer_retirements: false });
+        }
 
         if let Some(handle) = self.periodic_flush_handle.lock().take() {
             let _ = handle.join();
@@ -531,14 +505,9 @@ fn write_buffer_worker(ctx: WorkerContext, flush_rx: Receiver<FlushRequest>) {
         }
 
         // Wait for flush request with timeout to check shutdown periodically
-        let req = match flush_rx.recv_timeout(Duration::from_millis(500)) {
+        let req = match flush_rx.recv() {
             Ok(req) => req,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                continue;
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                break;
-            }
+            Err(_) => break,
         };
 
         let result = flush_worker_shards(&ctx, format, !req.defer_retirements);
