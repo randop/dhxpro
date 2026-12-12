@@ -6,7 +6,11 @@
 mod coordinator;
 mod index;
 mod repo;
+mod wal;
 
 pub use coordinator::{Clock, Fault, StateCoordinator, StoreHealth, MIN_VALID_TIME};
 pub use index::StateIndex;
-pub use repo::{LeaseScan, Repo, StoreLock, StoreOptions, LEASE_SCAN_PAGE};
+pub use wal::WalStore;
+pub use repo::{
+    LeaseScan, Repo, StoreLock, StoreOptions, DEFAULT_CHECKPOINT_EVERY, LEASE_SCAN_PAGE,
+};

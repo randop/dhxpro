@@ -3,7 +3,7 @@
 COUNT=${1:-200}
 CFG=${2:-/tmp/dhx/dhxpro.yaml}
 BIN=${BIN:-/home/claude/dhxpro/target/release}
-rm -f /tmp/dhx/state.feox /tmp/dhx/state.feox.lock /tmp/dhx/ctl.sock
+rm -f /tmp/dhx/state.feox /tmp/dhx/state.feox.lock /tmp/dhx/state.wal /tmp/dhx/state.wal.lock /tmp/dhx/ctl.sock
 $BIN/dhxpro --config $CFG >/tmp/dhx/daemon.log 2>&1 &
 PID=$!
 sleep 2
