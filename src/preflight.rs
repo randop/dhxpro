@@ -451,6 +451,7 @@ subnets:
             file_size_bytes: 8 * 1024 * 1024,
             max_memory_bytes: 8 * 1024 * 1024,
             hash_bits: 12,
+            checkpoint_every: 1,
         };
         storage_smoke_test(&options).unwrap();
         // The probe key must have been cleaned up.

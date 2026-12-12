@@ -12,6 +12,15 @@
     reason = "stderr is the intended operator-facing diagnostic channel; this static musl build has no logging framework"
 )]
 
+macro_rules! eprintln {
+    ($($a:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($a)*);
+        line.push('\n');
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }};
+}
+
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use rand::rngs::SmallRng;
@@ -193,7 +202,13 @@ impl DhcpServer {
             return Ok(());
         }
 
-        if now >= self.next_expiry_scan {
+        let has_expired = self
+            .coordinator
+            .next_expiry()?
+            .is_some_and(|first| first <= now);
+        if has_expired && now >= self.next_expiry_scan {
+            // Entries that cannot be cleaned yet (still-live lease) are
+            // retried at most every 10 s instead of on every wakeup.
             self.next_expiry_scan = now.saturating_add(10);
             match alloc::expire_state(&mut self.coordinator, now, 256) {
                 Ok(cleaned) if cleaned > 0 => {
@@ -206,6 +221,27 @@ impl DhcpServer {
             }
         }
         Ok(())
+    }
+
+    /// Seconds the event loop may sleep before maintenance is next needed.
+    ///
+    /// Deadline-driven: the earliest owner expiry, or a 5 minute safety wake
+    /// (wall-clock jumps) when nothing can expire. Never less than one
+    /// second, so a stuck entry cannot cause a busy loop.
+    pub fn next_timer_delay(&mut self) -> u64 {
+        const MAX_IDLE_SECONDS: u64 = 300;
+        let now = self.clock.now();
+        if !self.coordinator.is_healthy() {
+            return self.next_recovery_attempt.saturating_sub(now).clamp(1, 5);
+        }
+        match self.coordinator.next_expiry() {
+            Ok(Some(first)) => first
+                .max(self.next_expiry_scan)
+                .saturating_sub(now)
+                .clamp(1, MAX_IDLE_SECONDS),
+            Ok(None) => MAX_IDLE_SECONDS,
+            Err(_) => 5,
+        }
     }
 
     /// Handle one received DHCP datagram. Returns zero or more replies.

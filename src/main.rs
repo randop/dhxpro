@@ -71,6 +71,8 @@ fn run(cli: &Cli) -> Result<()> {
     reason = "stdout/stderr are the intended operator-facing channels; this static musl build has no logging framework"
 )]
 fn serve(config_path: &Path) -> Result<()> {
+    // Must precede every thread spawn so all threads inherit the blocked mask.
+    net::block_shutdown_signals()?;
     let config = Config::load(config_path)?;
     println!("{}", config.details());
 
@@ -98,7 +100,6 @@ fn serve(config_path: &Path) -> Result<()> {
     eprintln!("dhxpro: storage health: {:?}", server.health());
     let server = Arc::new(Mutex::new(server));
 
-    net::install_signal_handlers()?;
     let mut socket = net::UdpDhcpSocket::bind_dhcp()?;
     // Start control only after DHCP is bound: a failed bind should not leave
     // an advertised management surface behind.

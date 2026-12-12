@@ -25,47 +25,59 @@ use crate::server::{DhcpServer, Ingress, Outbound, DHCP_CLIENT_PORT, DHCP_SERVER
 
 const USER_DATA_RECV: u64 = 1;
 const USER_DATA_TIMER: u64 = 2;
+const USER_DATA_SIGNAL: u64 = 3;
+const USER_DATA_TIMER_REMOVE: u64 = 4;
 const USER_DATA_TX_BASE: u64 = 16;
 const USER_DATA_CANCEL_BASE: u64 = 1 << 63;
 const TX_INFLIGHT_LIMIT: usize = 32;
 const RX_BUFFER_LEN: usize = 4096;
-const TIMER_INTERVAL_SECONDS: u64 = 1;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-}
-
-/// Install SIGINT/SIGTERM handlers that merely set a flag. The event loop
-/// notices it on the next timer completion (at most one second).
+/// Block SIGINT/SIGTERM in the calling thread (and every thread spawned from
+/// it afterwards). They are consumed through a `signalfd` read on the ring, so
+/// the event loop wakes on shutdown without any periodic timer. Call this
+/// before spawning any thread.
 ///
 /// # Errors
 ///
-/// Returns an error when either signal cannot be registered.
-pub fn install_signal_handlers() -> Result<()> {
-    // SAFETY: `sigaction` is a plain C struct; the all-zero byte pattern is a
-    // valid value for every field on Linux.
-    let mut action: libc::sigaction = unsafe { zeroed() };
-    // SAFETY: `sigemptyset` only writes through the mask pointer, which
-    // points into `action`, and reads nothing else.
-    unsafe { libc::sigemptyset(std::ptr::from_mut(&mut action.sa_mask)) };
-    #[expect(
-        clippy::as_conversions,
-        reason = "libc models `sa_sigaction` as `usize`; no safe fn-pointer-to-integer conversion exists"
-    )]
-    let handler = on_shutdown_signal as *const () as usize;
-    action.sa_sigaction = handler;
-    action.sa_flags = 0;
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: `action` is fully initialized and only read during the call.
-        if unsafe { libc::sigaction(signal, std::ptr::from_ref(&action), std::ptr::null_mut()) }
-            != 0
-        {
-            return Err(Error::Io(io::Error::last_os_error()));
-        }
+/// Returns an error when the signal mask cannot be changed.
+pub fn block_shutdown_signals() -> Result<()> {
+    let set = shutdown_sigset();
+    // SAFETY: `set` is fully initialized and only read during the call.
+    let rc = unsafe {
+        libc::pthread_sigmask(
+            libc::SIG_BLOCK,
+            std::ptr::from_ref(&set),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(Error::Io(io::Error::from_raw_os_error(rc)));
     }
     Ok(())
+}
+
+fn shutdown_sigset() -> libc::sigset_t {
+    // SAFETY: the all-zero pattern is a valid `sigset_t` on Linux and
+    // `sigemptyset`/`sigaddset` only write through the pointer they are given.
+    unsafe {
+        let mut set: libc::sigset_t = zeroed();
+        libc::sigemptyset(std::ptr::from_mut(&mut set));
+        libc::sigaddset(std::ptr::from_mut(&mut set), libc::SIGINT);
+        libc::sigaddset(std::ptr::from_mut(&mut set), libc::SIGTERM);
+        set
+    }
+}
+
+fn create_signalfd() -> Result<RawFd> {
+    let set = shutdown_sigset();
+    // SAFETY: `set` is initialized and only read; -1 requests a new descriptor.
+    let fd = unsafe { libc::signalfd(-1, std::ptr::from_ref(&set), libc::SFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    Ok(fd)
 }
 
 /// `size_of::<T>()` narrowed to a `socklen_t` without a silent cast. Sizes of
@@ -116,6 +128,8 @@ fn probe_required_operations(ring: &IoUring) -> Result<()> {
         ("IORING_OP_SEND", opcode::Send::CODE),
         ("IORING_OP_TIMEOUT", opcode::Timeout::CODE),
         ("IORING_OP_ASYNC_CANCEL", opcode::AsyncCancel::CODE),
+        ("IORING_OP_TIMEOUT_REMOVE", opcode::TimeoutRemove::CODE),
+        ("IORING_OP_READ", opcode::Read::CODE),
     ] {
         if !probe.is_supported(code) {
             return Err(Error::IoUringUnavailable(format!(
@@ -225,9 +239,28 @@ fn socket_port(fd: RawFd) -> io::Result<u16> {
 }
 
 fn interface_name(ifindex: u32) -> Option<String> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if ifindex == 0 {
         return None;
     }
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(i, _)| *i == ifindex)
+            .map(|(_, n)| n.clone())
+    }) {
+        return Some(hit);
+    }
+    let resolved = interface_name_uncached(ifindex);
+    if let Some(name) = &resolved {
+        CACHE.with(|c| c.borrow_mut().push((ifindex, name.clone())));
+    }
+    resolved
+}
+
+fn interface_name_uncached(ifindex: u32) -> Option<String> {
     let mut buffer = [0u8; libc::IF_NAMESIZE + 1];
     // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes into
     // `buffer`, which holds IF_NAMESIZE + 1 bytes; it reads only `ifindex`.
@@ -433,8 +466,13 @@ pub struct UdpDhcpSocket {
     tx: HashMap<u64, SendOp>,
     next_tx_id: u64,
     timer: Box<Timespec>,
+    sigfd: RawFd,
+    sig_buf: Box<[u64; 16]>,
     recv_armed: bool,
     timer_armed: bool,
+    timer_cancelling: bool,
+    sig_armed: bool,
+    timer_fire_at: std::time::Instant,
 }
 
 impl UdpDhcpSocket {
@@ -454,6 +492,14 @@ impl UdpDhcpSocket {
             .map_err(|error| ring_startup_error("failed to create io_uring instance", &error))?;
         probe_required_operations(&ring)?;
         let fd = create_udp_socket(port)?;
+        let sigfd = match create_signalfd() {
+            Ok(sigfd) => sigfd,
+            Err(error) => {
+                // SAFETY: `fd` was just created and is closed exactly once.
+                unsafe { libc::close(fd) };
+                return Err(error);
+            }
+        };
         Ok(Self {
             fd,
             ring,
@@ -461,8 +507,13 @@ impl UdpDhcpSocket {
             tx: HashMap::new(),
             next_tx_id: USER_DATA_TX_BASE,
             timer: Box::new(Timespec::new()),
+            sigfd,
+            sig_buf: Box::new([0; 16]),
             recv_armed: false,
             timer_armed: false,
+            timer_cancelling: false,
+            sig_armed: false,
+            timer_fire_at: std::time::Instant::now(),
         })
     }
 
@@ -500,7 +551,9 @@ impl UdpDhcpSocket {
             "dhxpro: serving DHCP on UDP port {} via io_uring",
             self.local_port()?
         );
-        self.arm_timer()?;
+        let delay = lock_server(server)?.next_timer_delay();
+        self.arm_timer(delay)?;
+        self.arm_signal()?;
         self.arm_receive()?;
 
         loop {
@@ -528,15 +581,30 @@ impl UdpDhcpSocket {
                 }
             }
 
+            let mut state_changed = false;
             for (user_data, result, _flags) in completions {
                 match user_data {
                     USER_DATA_RECV => {
                         self.recv_armed = false;
+                        state_changed = true;
                         let mut server = lock_server(server)?;
                         self.handle_receive(result, &mut server)?;
                     }
+                    USER_DATA_SIGNAL => {
+                        self.sig_armed = false;
+                        if result > 0 {
+                            SHUTDOWN.store(true, Ordering::SeqCst);
+                        } else if result != -libc::ECANCELED {
+                            return Err(Error::net(format!(
+                                "signalfd read failed: {}",
+                                io::Error::from_raw_os_error(-result)
+                            )));
+                        }
+                    }
+                    USER_DATA_TIMER_REMOVE => {}
                     USER_DATA_TIMER => {
                         self.timer_armed = false;
+                        self.timer_cancelling = false;
                         if result == -libc::ETIME || result == 0 {
                             let mut server = lock_server(server)?;
                             if let Err(error) = server.tick() {
@@ -554,7 +622,15 @@ impl UdpDhcpSocket {
                 self.arm_receive()?;
             }
             if !self.timer_armed && !shutdown_requested() {
-                self.arm_timer()?;
+                let delay = lock_server(server)?.next_timer_delay();
+                self.arm_timer(delay)?;
+            } else if state_changed && self.timer_armed && !self.timer_cancelling {
+                // A new offer/lease may expire before the armed deadline.
+                let delay = lock_server(server)?.next_timer_delay();
+                let wanted = std::time::Instant::now() + std::time::Duration::from_secs(delay);
+                if wanted + std::time::Duration::from_secs(1) < self.timer_fire_at {
+                    self.cancel_timer()?;
+                }
             }
         }
 
@@ -578,8 +654,8 @@ impl UdpDhcpSocket {
         Ok(())
     }
 
-    fn arm_timer(&mut self) -> Result<()> {
-        *self.timer = Timespec::new().sec(TIMER_INTERVAL_SECONDS);
+    fn arm_timer(&mut self, delay_seconds: u64) -> Result<()> {
+        *self.timer = Timespec::new().sec(delay_seconds.max(1));
         let entry = opcode::Timeout::new(std::ptr::from_ref(&*self.timer))
             .build()
             .user_data(USER_DATA_TIMER);
@@ -592,6 +668,41 @@ impl UdpDhcpSocket {
                 .map_err(|error| Error::net(format!("io_uring submission queue full: {error}")))?;
         }
         self.timer_armed = true;
+        self.timer_fire_at =
+            std::time::Instant::now() + std::time::Duration::from_secs(delay_seconds.max(1));
+        Ok(())
+    }
+
+    fn cancel_timer(&mut self) -> Result<()> {
+        let entry = opcode::TimeoutRemove::new(USER_DATA_TIMER)
+            .build()
+            .user_data(USER_DATA_TIMER_REMOVE);
+        // SAFETY: the entry references only the target's user-data value.
+        unsafe {
+            self.ring
+                .submission()
+                .push(&entry)
+                .map_err(|error| Error::net(format!("io_uring submission queue full: {error}")))?;
+        }
+        self.timer_cancelling = true;
+        Ok(())
+    }
+
+    fn arm_signal(&mut self) -> Result<()> {
+        let buf = self.sig_buf.as_mut_ptr().cast::<u8>();
+        let len = u32::try_from(size_of::<[u64; 16]>()).unwrap_or(128);
+        let entry = opcode::Read::new(Fd(self.sigfd), buf, len)
+            .build()
+            .user_data(USER_DATA_SIGNAL);
+        // SAFETY: `sig_buf` is a stable boxed buffer owned by `self` that
+        // outlives the operation (cancel_and_drain waits for completion).
+        unsafe {
+            self.ring
+                .submission()
+                .push(&entry)
+                .map_err(|error| Error::net(format!("io_uring submission queue full: {error}")))?;
+        }
+        self.sig_armed = true;
         Ok(())
     }
 
@@ -708,6 +819,9 @@ impl UdpDhcpSocket {
         if self.timer_armed {
             pending.push(USER_DATA_TIMER);
         }
+        if self.sig_armed {
+            pending.push(USER_DATA_SIGNAL);
+        }
         pending.extend(self.tx.keys().copied());
         if pending.is_empty() {
             return;
@@ -748,6 +862,7 @@ impl UdpDhcpSocket {
         self.tx.clear();
         self.recv_armed = false;
         self.timer_armed = false;
+        self.sig_armed = false;
     }
 }
 
@@ -778,7 +893,10 @@ impl Drop for UdpDhcpSocket {
         // SAFETY: `self.fd` is the descriptor owned by this socket and is
         // closed exactly once here; `cancel_and_drain` has already released
         // every pending operation.
-        unsafe { libc::close(self.fd) };
+        unsafe {
+            libc::close(self.fd);
+            libc::close(self.sigfd);
+        }
     }
 }
 
@@ -1099,7 +1217,7 @@ mod tests {
     #[test]
     fn shutdown_cancels_and_drains_pending_operations() {
         let mut socket = UdpDhcpSocket::bind(0).expect("io_uring socket bind");
-        socket.arm_timer().expect("arm timer");
+        socket.arm_timer(1).expect("arm timer");
         socket.arm_receive().expect("arm receive");
         socket.ring.submit().expect("submit pending operations");
         socket.cancel_and_drain();

@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use feoxdb::FeoxStore;
 
+use crate::storage::wal::WalStore;
+
 use crate::config::StorageConfig;
 use crate::error::{Error, Result};
 use crate::keys;
@@ -77,7 +79,14 @@ pub struct StoreOptions {
     pub max_memory_bytes: usize,
     /// Hash bits of the store index.
     pub hash_bits: u32,
+    /// Retire journal intents after this many mutations. `1` retires every
+    /// intent immediately (3 flushes per mutation); larger values defer
+    /// retirement to a batched checkpoint (about 1 flush per mutation).
+    pub checkpoint_every: usize,
 }
+
+/// Default number of mutations between checkpoints for file-backed stores.
+pub const DEFAULT_CHECKPOINT_EVERY: usize = 64;
 
 impl StoreOptions {
     /// Derives the options from the validated storage configuration.
@@ -87,7 +96,16 @@ impl StoreOptions {
             file_size_bytes: storage.file_size_bytes(),
             max_memory_bytes: storage.max_memory_bytes(),
             hash_bits: storage.hash_bits,
+            checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
         }
+    }
+
+    /// True when the path selects the write-ahead-log engine (`*.wal`).
+    pub fn uses_wal(&self) -> bool {
+        self.path
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|extension| extension == "wal")
     }
 
     /// Options for an in-memory store.
@@ -97,6 +115,7 @@ impl StoreOptions {
             file_size_bytes: 0,
             max_memory_bytes: 0,
             hash_bits: 0,
+            checkpoint_every: 1,
         }
     }
 }
@@ -163,9 +182,76 @@ impl Drop for StoreLock {
     }
 }
 
-/// Thin, typed wrapper over a `FeoxStore`.
+/// Storage engine behind a [`Repo`].
+enum Backend {
+    Feox(FeoxStore),
+    Wal(WalStore),
+}
+
+impl Backend {
+    fn flush(&self) -> Result<()> {
+        match self {
+            Self::Feox(store) => Ok(store.flush()?),
+            Self::Wal(store) => store.flush(),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Feox(store) => match store.get(key) {
+                Ok(value) => Ok(Some(value)),
+                Err(feoxdb::FeoxError::KeyNotFound) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            Self::Wal(store) => store.get(key),
+        }
+    }
+
+    fn insert(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        match self {
+            Self::Feox(store) => {
+                store.insert(key, value)?;
+                Ok(())
+            }
+            Self::Wal(store) => store.insert(key, value),
+        }
+    }
+
+    fn compare_and_swap(&self, key: &[u8], expected: &[u8], new: &[u8]) -> Result<bool> {
+        match self {
+            Self::Feox(store) => Ok(store.compare_and_swap(key, expected, new)?),
+            Self::Wal(store) => {
+                if store.get(key)?.as_deref() == Some(expected) {
+                    store.insert(key, new)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        match self {
+            Self::Feox(store) => match store.delete(key) {
+                Ok(()) | Err(feoxdb::FeoxError::KeyNotFound) => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+            Self::Wal(store) => store.delete(key),
+        }
+    }
+
+    fn range_query(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            Self::Feox(store) => Ok(store.range_query(start, end, limit)?),
+            Self::Wal(store) => store.range_query(start, end, limit),
+        }
+    }
+}
+
+/// Thin, typed wrapper over the configured storage engine.
 pub struct Repo {
-    store: FeoxStore,
+    backend: Backend,
     lock: Option<StoreLock>,
     path: Option<PathBuf>,
 }
@@ -192,7 +278,8 @@ impl Repo {
             None => None,
         };
 
-        let store = match &options.path {
+        let backend = match &options.path {
+            Some(path) if options.uses_wal() => Backend::Wal(WalStore::open(Some(path))?),
             Some(path) => {
                 let path = path.to_str().ok_or_else(|| {
                     Error::State(format!(
@@ -215,19 +302,21 @@ impl Repo {
                 } else {
                     options.hash_bits
                 };
-                FeoxStore::builder()
-                    .device_path(path)
-                    .file_size(file_size)
-                    .max_memory(max_memory)
-                    .hash_bits(hash_bits)
-                    .enable_ttl(false)
-                    .build()?
+                Backend::Feox(
+                    FeoxStore::builder()
+                        .device_path(path)
+                        .file_size(file_size)
+                        .max_memory(max_memory)
+                        .hash_bits(hash_bits)
+                        .enable_ttl(false)
+                        .build()?,
+                )
             }
-            None => FeoxStore::new(None)?,
+            None => Backend::Feox(FeoxStore::new(None)?),
         };
 
         Ok(Self {
-            store,
+            backend,
             lock,
             path: options.path.clone(),
         })
@@ -243,6 +332,25 @@ impl Repo {
         self.lock.as_ref().map(StoreLock::path)
     }
 
+    /// True when one `flush` commits every buffered write atomically, so the
+    /// redo journal is unnecessary.
+    pub fn is_atomic_batch(&self) -> bool {
+        matches!(self.backend, Backend::Wal(_))
+    }
+
+    /// Discard unflushed writes and re-read durable state (no-op for FeOxDB,
+    /// which recovers through the redo journal).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the log cannot be re-read.
+    pub fn reload(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Wal(store) => store.reload(),
+            Backend::Feox(_) => Ok(()),
+        }
+    }
+
     /// True when the store is backed by a file.
     pub fn is_persistent(&self) -> bool {
         self.path.is_some()
@@ -254,8 +362,7 @@ impl Repo {
     ///
     /// Returns an error when the flush fails.
     pub fn flush(&self) -> Result<()> {
-        self.store.flush()?;
-        Ok(())
+        self.backend.flush()
     }
 
     /// Raw value of `key`.
@@ -264,11 +371,7 @@ impl Repo {
     ///
     /// Returns an error when the store read fails.
     pub fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.store.get(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(feoxdb::FeoxError::KeyNotFound) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        self.backend.get(key)
     }
 
     /// Stores a raw value.
@@ -277,8 +380,7 @@ impl Repo {
     ///
     /// Returns an error when the store write fails.
     pub fn put_raw(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.store.insert(key, value)?;
-        Ok(())
+        self.backend.insert(key, value)
     }
 
     /// Idempotent delete: a missing key is treated as already deleted.
@@ -287,10 +389,7 @@ impl Repo {
     ///
     /// Returns an error when the store delete fails.
     pub fn delete_raw(&self, key: &[u8]) -> Result<()> {
-        match self.store.delete(key) {
-            Ok(()) | Err(feoxdb::FeoxError::KeyNotFound) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self.backend.delete(key)
     }
 
     /// Scan every key sharing `prefix`, paginating through `range_query`.
@@ -303,7 +402,7 @@ impl Repo {
         let (mut start, end) = keys::prefix_bounds(prefix);
         let mut out = Vec::new();
         loop {
-            let page = self.store.range_query(&start, &end, SCAN_PAGE)?;
+            let page = self.backend.range_query(&start, &end, SCAN_PAGE)?;
             let page_len = page.len();
             if let Some((last_key, _)) = page.last() {
                 start.clone_from(last_key);
@@ -476,7 +575,7 @@ impl Repo {
         if scan.done || limit == 0 {
             return Ok(Vec::new());
         }
-        let page = self.store.range_query(&scan.start, &scan.end, limit)?;
+        let page = self.backend.range_query(&scan.start, &scan.end, limit)?;
         let page_len = page.len();
         if page_len < limit {
             scan.done = true;
@@ -683,9 +782,11 @@ impl Repo {
                 "FeOxDB probe returned a wrong value".to_string(),
             ));
         }
-        let swapped =
-            self.store
-                .compare_and_swap(key, b"dhxpro-probe-value-v1", b"dhxpro-probe-value-v2")?;
+        let swapped = self.backend.compare_and_swap(
+            key,
+            b"dhxpro-probe-value-v1",
+            b"dhxpro-probe-value-v2",
+        )?;
         if !swapped {
             return Err(Error::State(
                 "FeOxDB compare_and_swap did not apply the expected update".to_string(),

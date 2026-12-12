@@ -1,0 +1,24 @@
+schema_version: 1
+storage:
+  path: /tmp/dhx/state.wal
+  file_size_mib: 64
+  max_memory_mib: 64
+  hash_bits: 12
+control_socket: /tmp/dhx/ctl.sock
+authoritative: true
+subnets:
+  - id: lan
+    interface: vA
+    cidr: 10.77.0.0/20
+    server_identifier: 10.77.0.1
+    range:
+      start: 10.77.0.10
+      end: 10.77.15.250
+    exclusions: []
+    routers: [10.77.0.1]
+    dns_servers: [10.77.0.1]
+    domain_name: lan.example
+    lease_seconds: 3600
+    offer_hold_seconds: 60
+    decline_hold_seconds: 3600
+    allocation_strategy: incremental

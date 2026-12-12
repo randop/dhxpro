@@ -24,6 +24,7 @@ use crate::model::{
     encode_record, IpOwner, JournalIntent, JournalOp, LeaseRecord, OwnerRole, ReservationRecord,
     SubnetMeta,
 };
+use crate::storage::index::StateIndex;
 use crate::storage::repo::{LeaseScan, Repo, StoreOptions};
 
 /// Any wall clock before 2020-01-01 is treated as invalid. Starting with a
@@ -158,6 +159,23 @@ pub struct StateCoordinator {
     health: StoreHealth,
     next_sequence: u64,
     faults: VecDeque<Fault>,
+    /// Lazily loaded write-through index; `None` until first needed and
+    /// after any failed journal run (rebuilt from the store on demand).
+    index: Option<StateIndex>,
+    /// Sequences of applied intents whose retirement is deferred to the
+    /// next checkpoint. Always in ascending order (prefix retirement).
+    pending_retire: Vec<u64>,
+    checkpoint_every: usize,
+}
+
+impl Drop for StateCoordinator {
+    fn drop(&mut self) {
+        // Best effort: unretired intents are harmless (they replay on the
+        // next open) but retiring them now keeps the store tidy.
+        if self.health.is_healthy() {
+            let _ = self.checkpoint();
+        }
+    }
 }
 
 impl StateCoordinator {
@@ -179,6 +197,9 @@ impl StateCoordinator {
             health: StoreHealth::Healthy,
             next_sequence: 1,
             faults: VecDeque::new(),
+            index: None,
+            pending_retire: Vec::new(),
+            checkpoint_every: options.checkpoint_every.max(1),
         };
 
         let intents = coordinator.repo.intents()?;
@@ -239,7 +260,14 @@ impl StateCoordinator {
             ops,
         };
         intent.validate()?;
-        if let Err(error) = self.run_journal(&intent) {
+        let atomic = self.repo.is_atomic_batch();
+        let outcome = if atomic {
+            self.run_atomic(&intent)
+        } else {
+            self.run_journal(&intent)
+        };
+        if let Err(error) = outcome {
+            self.index = None;
             self.health = StoreHealth::Unhealthy(error.to_string());
             return Err(error);
         }
@@ -247,6 +275,12 @@ impl StateCoordinator {
         self.next_sequence = sequence
             .checked_add(1)
             .ok_or_else(|| Error::state("journal sequence exhausted"))?;
+        if !atomic {
+            self.pending_retire.push(sequence);
+            if self.pending_retire.len() >= self.checkpoint_every {
+                self.checkpoint()?;
+            }
+        }
         Ok(())
     }
 
@@ -270,13 +304,68 @@ impl StateCoordinator {
             }
         }
 
+        Ok(())
+    }
+
+    /// Commit a mutation on an atomic-batch backend: apply every op, then one
+    /// flush makes the whole batch durable all-or-nothing. No intent record,
+    /// checkpoint or replay is needed.
+    fn run_atomic(&mut self, intent: &JournalIntent) -> Result<()> {
+        self.check_fault(Fault::BeforeIntentWrite)?;
+        for (index, op) in intent.ops.iter().enumerate() {
+            self.apply_op(op)?;
+            if self.fault_matches(Fault::AfterApply(index + 1)) {
+                return Err(Error::state(format!(
+                    "injected failure: after applying operation {}",
+                    index + 1
+                )));
+            }
+        }
+        if self.fault_matches(Fault::FailIntentFlush) {
+            return Err(Error::state("injected failure: commit flush"));
+        }
+        self.repo.flush()?;
+        self.check_fault(Fault::AfterIntentFlush)?;
+        Ok(())
+    }
+
+    /// Make every applied mutation durable, then retire its journal intent.
+    ///
+    /// Intents are retired strictly in sequence order and only after the
+    /// applied state is durable, so a crash at any point leaves a suffix of
+    /// intents that replays idempotently. Called automatically every
+    /// `checkpoint_every` mutations, on drop, and at clean shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a flush or retirement fails; the coordinator is
+    /// then unhealthy until recovery replays the remaining intents.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if self.pending_retire.is_empty() {
+            return Ok(());
+        }
+        if let StoreHealth::Unhealthy(message) = &self.health {
+            return Err(Error::StorageUnhealthy(message.clone()));
+        }
+        let result = self.run_checkpoint();
+        if let Err(error) = &result {
+            self.index = None;
+            self.health = StoreHealth::Unhealthy(error.to_string());
+        }
+        result
+    }
+
+    fn run_checkpoint(&mut self) -> Result<()> {
         if self.fault_matches(Fault::FailStateFlush) {
             return Err(Error::state("injected failure: state flush"));
         }
         self.repo.flush()?;
         self.check_fault(Fault::AfterStateFlush)?;
 
-        self.repo.delete_intent(intent.sequence)?;
+        let pending = std::mem::take(&mut self.pending_retire);
+        for sequence in pending {
+            self.repo.delete_intent(sequence)?;
+        }
         if self.fault_matches(Fault::FailRetireFlush) {
             return Err(Error::state("injected failure: retire flush"));
         }
@@ -285,11 +374,63 @@ impl StateCoordinator {
         Ok(())
     }
 
-    fn apply_op(&self, op: &JournalOp) -> Result<()> {
+    /// Number of applied intents still waiting for the next checkpoint.
+    pub fn pending_checkpoint(&self) -> usize {
+        self.pending_retire.len()
+    }
+
+    fn apply_op(&mut self, op: &JournalOp) -> Result<()> {
         match op {
-            JournalOp::Put { key, value } => self.repo.put_raw(key, value),
-            JournalOp::Delete { key } => self.repo.delete_raw(key),
+            JournalOp::Put { key, value } => self.repo.put_raw(key, value)?,
+            JournalOp::Delete { key } => self.repo.delete_raw(key)?,
         }
+        if let Some(index) = self.index.as_mut() {
+            let mirrored = match op {
+                JournalOp::Put { key, value } => index.apply_put(key, value),
+                JournalOp::Delete { key } => index.apply_delete(key),
+            };
+            if mirrored.is_err() {
+                // Drop the index; it is rebuilt (and the problem surfaced)
+                // from the store on the next read.
+                self.index = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the in-memory owner/reservation index if it is not loaded yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be scanned or a record is malformed.
+    pub fn ensure_index(&mut self) -> Result<()> {
+        if self.index.is_none() {
+            let owners = self.repo.owners()?;
+            let reservations = self.repo.reservations()?;
+            self.index = Some(StateIndex::build(owners, reservations));
+        }
+        Ok(())
+    }
+
+    /// The loaded index. Call [`Self::ensure_index`] first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index has not been loaded.
+    pub fn index(&self) -> Result<&StateIndex> {
+        self.index
+            .as_ref()
+            .ok_or_else(|| Error::state("state index is not loaded"))
+    }
+
+    /// Earliest owner expiry, loading the index on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index cannot be loaded.
+    pub fn next_expiry(&mut self) -> Result<Option<u64>> {
+        self.ensure_index()?;
+        Ok(self.index()?.first_expiry())
     }
 
     /// Replay every pending intent in sequence order. Returns the number of
@@ -314,6 +455,7 @@ impl StateCoordinator {
         }
         // A flush with no pending intents is the health probe.
         self.repo.flush()?;
+        self.pending_retire.clear();
         Ok(applied)
     }
 
@@ -330,6 +472,10 @@ impl StateCoordinator {
         if self.is_healthy() {
             return Ok(());
         }
+        // Atomic-batch backends drop uncommitted writes here; FeOxDB recovers
+        // through intent replay instead.
+        self.repo.reload()?;
+        self.index = None;
         self.replay_pending()?;
         self.health = StoreHealth::Healthy;
         eprintln!("dhxpro: storage health restored after a successful flush/replay");
@@ -1028,6 +1174,7 @@ mod tests {
             file_size_bytes: 8 * 1024 * 1024,
             max_memory_bytes: 8 * 1024 * 1024,
             hash_bits: 12,
+            checkpoint_every: 1,
         };
         let first = StateCoordinator::open(&options).unwrap();
         let second = StateCoordinator::open(&options);
@@ -1046,6 +1193,7 @@ mod tests {
             file_size_bytes: 8 * 1024 * 1024,
             max_memory_bytes: 8 * 1024 * 1024,
             hash_bits: 12,
+            checkpoint_every: 1,
         };
         let mac = MacAddr::parse("aabbccddeeff").unwrap();
         let ip = Ipv4Addr::new(192, 168, 1, 100);
@@ -1070,6 +1218,7 @@ mod tests {
             file_size_bytes: 8 * 1024 * 1024,
             max_memory_bytes: 8 * 1024 * 1024,
             hash_bits: 12,
+            checkpoint_every: 1,
         };
         let mac = MacAddr::parse("aabbccddeeff").unwrap();
         let ip = Ipv4Addr::new(192, 168, 1, 100);
@@ -1083,6 +1232,161 @@ mod tests {
         let coordinator = StateCoordinator::open(&options).unwrap();
         assert_eq!(coordinator.repo.intents().unwrap(), []);
         assert!(coordinator.lease(mac).unwrap().is_some());
+        assert!(coordinator.owner(ip).unwrap().is_some());
+    }
+
+    fn deferred_options(path: Option<std::path::PathBuf>, every: usize) -> StoreOptions {
+        StoreOptions {
+            path,
+            file_size_bytes: 8 * 1024 * 1024,
+            max_memory_bytes: 0,
+            hash_bits: 12,
+            checkpoint_every: every,
+        }
+    }
+
+    #[test]
+    fn deferred_checkpoint_retires_intents_in_batches() {
+        let mut coordinator = StateCoordinator::open(&StoreOptions {
+            checkpoint_every: 3,
+            ..StoreOptions::memory()
+        })
+        .unwrap();
+        for n in 0..2u8 {
+            let mac = MacAddr::new([0xaa, 0, 0, 0, 0, n]);
+            let (ops, _) = sample_ops(mac, Ipv4Addr::new(192, 168, 1, 100 + n), 1);
+            coordinator.apply(ops, 100).unwrap();
+        }
+        assert_eq!(coordinator.repo.intents().unwrap().len(), 2);
+        assert_eq!(coordinator.pending_checkpoint(), 2);
+
+        let mac = MacAddr::new([0xaa, 0, 0, 0, 0, 9]);
+        let (ops, _) = sample_ops(mac, Ipv4Addr::new(192, 168, 1, 120), 1);
+        coordinator.apply(ops, 100).unwrap();
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
+        assert_eq!(coordinator.pending_checkpoint(), 0);
+    }
+
+    #[test]
+    fn unretired_intents_replay_in_sequence_order_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = deferred_options(Some(dir.path().join("state.feox")), 1000);
+        let mac = MacAddr::parse("aabbccddeeff").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+        {
+            let mut coordinator = StateCoordinator::open(&options).unwrap();
+            // Two mutations of the same keys: replay must end at generation 2.
+            for generation in [1, 2] {
+                let (ops, _) = sample_ops(mac, ip, generation);
+                coordinator.apply(ops, 100).unwrap();
+            }
+            assert_eq!(coordinator.pending_checkpoint(), 2);
+            // Simulate a crash: unhealthy coordinators skip the drop checkpoint.
+            coordinator.health = StoreHealth::Unhealthy("simulated crash".to_string());
+        }
+        let coordinator = StateCoordinator::open(&options).unwrap();
+        let lease = coordinator.lease(mac).unwrap().unwrap();
+        assert_eq!(lease.entries_by_subnet["lan"].generation, 2);
+        assert_eq!(coordinator.owner(ip).unwrap().unwrap().generation, 2);
+        assert_eq!(coordinator.repo.intents().unwrap(), []);
+    }
+
+    #[test]
+    fn dropping_a_healthy_coordinator_retires_pending_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = deferred_options(Some(dir.path().join("state.feox")), 1000);
+        let mac = MacAddr::parse("aabbccddeeff").unwrap();
+        {
+            let mut coordinator = StateCoordinator::open(&options).unwrap();
+            let (ops, _) = sample_ops(mac, Ipv4Addr::new(192, 168, 1, 100), 1);
+            coordinator.apply(ops, 100).unwrap();
+            assert_eq!(coordinator.pending_checkpoint(), 1);
+        }
+        // Inspect the raw store: no coordinator, so no replay on open.
+        let repo = Repo::open(&options).unwrap();
+        assert_eq!(repo.intents().unwrap(), []);
+    }
+
+    #[test]
+    fn checkpoint_failure_blocks_mutations_until_recovery() {
+        for fault in [Fault::FailStateFlush, Fault::FailRetireFlush] {
+            let mut coordinator = StateCoordinator::open(&StoreOptions {
+                checkpoint_every: 2,
+                ..StoreOptions::memory()
+            })
+            .unwrap();
+            let mac_a = MacAddr::new([0xaa, 0, 0, 0, 0, 1]);
+            let mac_b = MacAddr::new([0xaa, 0, 0, 0, 0, 2]);
+            let (ops, _) = sample_ops(mac_a, Ipv4Addr::new(192, 168, 1, 100), 1);
+            coordinator.apply(ops, 100).unwrap();
+            coordinator.inject_fault(fault);
+            let (ops, _) = sample_ops(mac_b, Ipv4Addr::new(192, 168, 1, 101), 1);
+            assert!(coordinator.apply(ops, 100).is_err(), "{fault:?}");
+            assert!(!coordinator.is_healthy(), "{fault:?}");
+
+            coordinator.recover_health().unwrap();
+            assert!(coordinator.is_healthy(), "{fault:?}");
+            assert_eq!(coordinator.pending_checkpoint(), 0);
+            assert_eq!(coordinator.repo.intents().unwrap(), []);
+            assert!(coordinator.lease(mac_a).unwrap().is_some());
+            assert!(coordinator.lease(mac_b).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn wal_backend_commits_atomically_with_one_flush_and_no_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = deferred_options(Some(dir.path().join("state.wal")), 1);
+        let mac = MacAddr::parse("aabbccddeeff").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+        {
+            let mut coordinator = StateCoordinator::open(&options).unwrap();
+            let (ops, _) = sample_ops(mac, ip, 1);
+            coordinator.apply(ops, 100).unwrap();
+            assert_eq!(coordinator.repo.intents().unwrap(), []);
+            assert_eq!(coordinator.pending_checkpoint(), 0);
+        }
+        let coordinator = StateCoordinator::open(&options).unwrap();
+        assert!(coordinator.lease(mac).unwrap().is_some());
+        assert_eq!(coordinator.owner(ip).unwrap().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn wal_backend_failed_commit_leaves_nothing_after_recovery() {
+        for fault in [Fault::FailIntentFlush, Fault::AfterApply(1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = deferred_options(Some(dir.path().join("state.wal")), 1);
+            let mac = MacAddr::parse("aabbccddeeff").unwrap();
+            let ip = Ipv4Addr::new(192, 168, 1, 100);
+            let mut coordinator = StateCoordinator::open(&options).unwrap();
+            let (ops, _) = sample_ops(mac, ip, 1);
+            coordinator.inject_fault(fault);
+            assert!(coordinator.apply(ops, 100).is_err(), "{fault:?}");
+            assert!(!coordinator.is_healthy(), "{fault:?}");
+
+            coordinator.recover_health().unwrap();
+            assert!(coordinator.is_healthy(), "{fault:?}");
+            // All-or-nothing: neither half of the mutation survived.
+            assert!(coordinator.lease(mac).unwrap().is_none(), "{fault:?}");
+            assert!(coordinator.owner(ip).unwrap().is_none(), "{fault:?}");
+            // And the coordinator keeps working afterwards.
+            let (ops, _) = sample_ops(mac, ip, 2);
+            coordinator.apply(ops, 200).unwrap();
+            assert!(coordinator.owner(ip).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn wal_backend_commit_failure_after_flush_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = deferred_options(Some(dir.path().join("state.wal")), 1);
+        let mac = MacAddr::parse("aabbccddeeff").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+        let mut coordinator = StateCoordinator::open(&options).unwrap();
+        let (ops, _) = sample_ops(mac, ip, 1);
+        coordinator.inject_fault(Fault::AfterIntentFlush);
+        assert!(coordinator.apply(ops, 100).is_err());
+        coordinator.recover_health().unwrap();
         assert!(coordinator.owner(ip).unwrap().is_some());
     }
 }

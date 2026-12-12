@@ -262,6 +262,7 @@ const _: () = {
 pub struct ControlServer {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    listener_fd: std::os::fd::RawFd,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -298,6 +299,7 @@ impl ControlServer {
             return Err(error);
         }
 
+        let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let thread = match thread::Builder::new()
@@ -316,6 +318,7 @@ impl ControlServer {
         Ok(Self {
             socket_path,
             shutdown,
+            listener_fd,
             thread: Some(thread),
         })
     }
@@ -333,6 +336,8 @@ impl Drop for ControlServer {
     )]
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        // SAFETY: the listener fd stays open until the control thread is joined below.
+        unsafe { libc::shutdown(self.listener_fd, libc::SHUT_RDWR) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -348,7 +353,7 @@ impl Drop for ControlServer {
 }
 
 fn configure_listener(listener: &UnixListener, path: &Path) -> Result<()> {
-    listener.set_nonblocking(true).map_err(|error| {
+    listener.set_nonblocking(false).map_err(|error| {
         Error::control(format!(
             "failed to configure control socket {}: {error}",
             path.display()
@@ -421,6 +426,7 @@ fn serve(listener: &UnixListener, server: &Mutex<DhcpServer>, shutdown: &AtomicB
                     eprintln!("dhxpro: control connection error: {error}");
                 }
             }
+            Err(_) if shutdown.load(Ordering::Relaxed) => break,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
